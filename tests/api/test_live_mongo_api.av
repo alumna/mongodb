@@ -1,0 +1,226 @@
+// Top-down live API / E2E tests for alumna_mongo against Docker MongoDB 8 (rs0):
+// Alumna App HTTP CRUD, queries, $sort/$limit/$skip/$select, unique indexes (422),
+// $unset, patch_where, ACID transactions (commit + rollback), GridFS Bytes, and Change Streams.
+
+import alumna { App, AppClient, Context, Method, Schema, ServiceError }
+import alumna.types { AnyData, Record }
+import alumna_mongo
+import mongo
+import std.process
+import std.testing
+import std.time
+
+fn str_field(rec: Record, key: String): String {
+  if v = rec.get(key) {
+    switch v {
+      case s: String { return s }
+      else { }
+    }
+  }
+  ""
+}
+
+fn int_field(rec: Record, key: String): Int {
+  if v = rec.get(key) {
+    switch v {
+      case n: Int { return n }
+      else { }
+    }
+  }
+  -1
+}
+
+fn main {
+  t = std.testing.Test.new()
+  uri = process.env("ALUMNA_MONGO_URI") ?? "mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true"
+  db_name = "alumna_mongo_api_test"
+
+  t.test("Alumna App HTTP CRUD, queries, unique indexes, $unset, and patch_where", () {
+    m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    defer m.close()
+    t.check(!m.is_closed(), "mongo pool open")
+
+    user_schema = Schema.new()
+      .str("email", unique: true)
+      .str("name", min_length: 1)
+      .int("age", required: false)
+      .str("note", required: false)
+
+    // Use a unique collection name per run so retries start clean
+    coll_name = "users_${alumna_mongo.new_oid()}"
+    msvc = m.service(db_name, coll_name, schema: user_schema, max_limit: 2) else e {
+      panic("service: ${e.message()}")
+    }
+    msvc.create_indexes() else e { panic("create_indexes: ${e.message()}") }
+
+    app = App.new().mount("/users", msvc.to_service())
+    compiled = app.compile() else e { panic("compile: ${e.message()}") }
+    client = AppClient.new(compiled)
+
+    // 1. POST /users (201)
+    r1 = client.post("/users", ["email": "alice@example.com", "name": "Alice", "age": 30, "note": "vip"])
+    t.check(r1.status() == 201, "POST /users 201")
+    u1 = r1.json_record() else _ { panic("u1 json") }
+    id1 = str_field(u1, "id")
+    t.check(alumna_mongo.is_valid_oid(id1), "created id is 24-hex ObjectId")
+
+    // Duplicate email -> 422
+    r_dup = client.post("/users", ["email": "alice@example.com", "name": "Alice2", "age": 20])
+    t.check(r_dup.status() == 422, "duplicate unique email returns 422")
+
+    // Create 2 more users
+    r2 = client.post("/users", ["email": "bob@example.com", "name": "Bob", "age": 25])
+    r3 = client.post("/users", ["email": "carol@example.com", "name": "Carol", "age": 40])
+    t.check(r2.status() == 201 && r3.status() == 201, "created Bob and Carol")
+
+    // 2. GET /users/:id (200 + 404)
+    rg = client.get("/users/${id1}")
+    t.check(rg.status() == 200, "GET /users/:id 200")
+    ug = rg.json_record() else _ { panic("ug json") }
+    t.check(str_field(ug, "name") == "Alice" && int_field(ug, "age") == 30, "GET returns exact fields")
+    t.check(client.get("/users/507f1f77bcf86cd799439011").status() == 404, "GET missing oid -> 404")
+    t.check(client.get("/users/not-an-oid").status() == 404, "GET invalid oid -> 404")
+
+    // 3. GET /users with filter, $sort, $limit (clamped by max_limit=2), $select
+    rf = client.get("/users?age[$gte]=25&$sort=age:-1&$limit=10&$select=name,age")
+    t.check(rf.status() == 200, "GET /users filtered 200")
+    recs = rf.json_records() else _ { panic("recs json") }
+    t.check(recs.size == 2, "max_limit=2 clamps $limit=10")
+    t.check(str_field(recs[0], "name") == "Carol" && str_field(recs[1], "name") == "Alice", "$sort age:-1 ordering")
+    t.check(str_field(recs[0], "email") == "", "$select excluded email")
+
+    // Exclusion projection ($select=-note)
+    rf_exc = client.get("/users?name=Alice&$select=-note")
+    t.check(rf_exc.status() == 200, "GET exclusion projection 200")
+    exc_recs = rf_exc.json_records() else _ { panic("exc json") }
+    t.check(exc_recs.size == 1 && str_field(exc_recs[0], "note") == "", "$select=-note excluded note")
+
+    // $limit=0 returns [] (never unlimited!)
+    rf0 = client.get("/users?$limit=0")
+    t.check(rf0.status() == 200, "GET /users?$limit=0 200")
+    recs0 = rf0.json_records() else _ { panic("recs0 json") }
+    t.check(recs0.size == 0, "$limit=0 returns empty array")
+
+    // 4. PUT /users/:id (200)
+    ru = client.put("/users/${id1}", ["email": "alice@example.com", "name": "Alice Updated", "age": 31, "note": "keep"])
+    t.check(ru.status() == 200, "PUT /users/:id 200")
+    uu = ru.json_record() else _ { panic("uu json") }
+    t.check(str_field(uu, "name") == "Alice Updated" && int_field(uu, "age") == 31, "PUT updated record")
+
+    // 5. PATCH /users/:id with $unset
+    unset_map: Record = ["note": true]
+    rp = client.patch("/users/${id1}", ["age": 32, "$unset": unset_map])
+    t.check(rp.status() == 200, "PATCH /users/:id 200")
+    up = rp.json_record() else _ { panic("up json") }
+    t.check(int_field(up, "age") == 32 && str_field(up, "note") == "", "PATCH updated age and $unset note")
+
+    // 6. patch_where conditional atomic update
+    pw_ctx = Context.new("/users/${id1}", Method.patch, id: id1)
+    pw_ctx.data = ["age": 33]
+    pw_ok = msvc.patch_where(pw_ctx, ["age": 32]) else e { panic("pw ok: ${e.message()}") }
+    t.check(int_field(pw_ok, "age") == 33, "patch_where succeeds when condition matches")
+    pw_miss = switch msvc.patch_where(pw_ctx, ["age": 999]) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(pw_miss == 404, "patch_where returns 404 when condition misses")
+
+    // 7. DELETE /users/:id (204) then 404
+    t.check(client.delete("/users/${id1}").status() == 204, "DELETE /users/:id 204")
+    t.check(client.delete("/users/${id1}").status() == 404, "second DELETE returns 404")
+    nil
+  })
+
+  t.test("ACID transactions (commit + rollback), GridFS Bytes, and Change Streams", () {
+    m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    defer m.close()
+
+    tx_coll = "tx_${alumna_mongo.new_oid()}"
+    // Ensure collection exists before starting multi-doc transaction on rs0
+    seed_svc = m.service(db_name, tx_coll) else e { panic(e.message()) }
+    seed_ctx = Context.new("/tx", Method.create)
+    seed_ctx.data = ["tag": "seed"]
+    _ = seed_svc.create(seed_ctx) else e { panic(e.message()) }
+
+    // Commit transaction (including empty no-op tx.patch preserving all fields)
+    m.transaction((tx): Void | ServiceError {
+      r = tx.insert_one(db_name, tx_coll, ["tag": "committed", "n": 1])?
+      id = str_field(r, "id")
+      _ = tx.patch(db_name, tx_coll, id, ["n": 2])?
+      noop = tx.patch(db_name, tx_coll, id, Hash(String, AnyData).new())?
+      if str_field(noop, "tag") != "committed" || int_field(noop, "n") != 2 {
+        return ServiceError.internal("empty tx.patch wiped fields")
+      }
+      got = tx.get(db_name, tx_coll, id)?
+      if _ = got { } else { return ServiceError.internal("missing in tx") }
+      nil
+    }) else e { panic("tx commit: ${e.message()}") }
+
+    // Rollback transaction
+    rb_status = switch m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one(db_name, tx_coll, ["tag": "rolled_back"])?
+      ServiceError.conflict("force rollback")
+    }) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(rb_status == 409, "transaction aborts and returns caller ServiceError")
+
+    // Verify committed doc exists and rolled_back doc does NOT exist
+    all_tx = seed_svc.find(Context.new("/tx", Method.find)) else e { panic(e.message()) }
+    saw_committed = false
+    saw_rolled_back = false
+    for r in all_tx {
+      tag = str_field(r, "tag")
+      if tag == "committed" && int_field(r, "n") == 2 { saw_committed = true }
+      if tag == "rolled_back" { saw_rolled_back = true }
+    }
+    t.check(saw_committed && !saw_rolled_back, "transaction commit persisted and abort rolled back")
+
+    // GridFS binary upload/download/find/delete
+    gfs = m.gridfs(db_name, bucket_name: "files_${alumna_mongo.new_oid()}") else e { panic(e.message()) }
+    payload = "hello\u{0}binary\u{ff}gridfs".bytes
+    file_id = gfs.upload_bytes("doc.bin", payload, metadata: ["kind": "test"]) else e { panic("upload: ${e.message()}") }
+    t.check(alumna_mongo.is_valid_oid(file_id), "GridFS upload returned valid oid")
+    dl = gfs.download_bytes(file_id) else e { panic("download: ${e.message()}") }
+    t.check(dl.size == payload.size && dl[0] == payload[0] && dl[5] == 0, "GridFS download_bytes exact")
+    listed = gfs.find() else e { panic("gfs find: ${e.message()}") }
+    t.check(listed.size == 1, "GridFS find lists 1 file")
+    gfs.delete(file_id) else e { panic("gfs delete: ${e.message()}") }
+    dl_after = switch gfs.download_bytes(file_id) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(dl_after == 404, "GridFS download after delete -> 404")
+
+    // Change Stream on collection
+    cs_coll = "cs_${alumna_mongo.new_oid()}"
+    cs_svc = m.service(db_name, cs_coll) else e { panic(e.message()) }
+    cs = m.watch(db_name, cs_coll, opts_json: "{\"maxAwaitTimeMS\": 500}") else e { panic("watch: ${e.message()}") }
+    defer cs.close()
+
+    ins_ctx = Context.new("/cs", Method.create)
+    ins_ctx.data = ["hello": "stream"]
+    _ = cs_svc.create(ins_ctx) else e { panic("cs create: ${e.message()}") }
+
+    got_ev = false
+    for _i in 0..10 {
+      switch cs.next() {
+        case e: mongo.MongoError { panic("cs next: ${e.message()}") }
+        case ev_json: String {
+          if ev_json.contains("insert") && ev_json.contains("stream") {
+            got_ev = true
+            break
+          }
+        }
+        case nil { }
+      }
+    }
+    t.check(got_ev, "ChangeStream observed live insert event")
+    cs.close()
+    t.check(cs.is_closed(), "MongoChangeStream.close releases stream and pooled client")
+    nil
+  })
+
+  t.finish()
+}

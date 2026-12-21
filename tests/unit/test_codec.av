@@ -1,0 +1,205 @@
+// Bottom-up offline unit tests for alumna_mongo.codec.
+
+import alumna.error { ServiceError, StoreError }
+import alumna.types { AnyData, Record }
+import alumna_mongo.codec {
+  decode_doc_json,
+  decode_docs_json,
+  decode_find_and_modify_value,
+  encode_document,
+  encode_eq_filter,
+  encode_oid_filter,
+  encode_update_doc,
+  extract_reply_count,
+  extract_uploaded_id,
+  index_name_from_err,
+  is_valid_oid,
+  map_mongo_error,
+  new_oid,
+  normalize_oid,
+  sanitize_error,
+  validate_uri
+}
+import std.testing
+import std.time
+
+fn is_ok_store(r: Void | StoreError): Bool {
+  switch r {
+    case StoreError { false }
+    else { true }
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("ObjectId validation and generation", () {
+    t.check(is_valid_oid("507f1f77bcf86cd799439011"), "lowercase hex valid")
+    t.check(is_valid_oid("507F1F77BCF86CD799439011"), "uppercase hex valid")
+    t.check(!is_valid_oid(""), "empty invalid")
+    t.check(!is_valid_oid("507f1f77bcf86cd79943901"), "23 chars invalid")
+    t.check(!is_valid_oid("507f1f77bcf86cd7994390111"), "25 chars invalid")
+    t.check(!is_valid_oid("507f1f77bcf86cd79943901g"), "non-hex invalid")
+    oid1 = new_oid()
+    oid2 = new_oid()
+    t.check(is_valid_oid(oid1) && is_valid_oid(oid2) && oid1 != oid2, "new_oid generates distinct valid 24-hex ids")
+    t.check(normalize_oid("507F1F77BCF86CD799439011") == "507f1f77bcf86cd799439011", "normalize_oid lowercases hex")
+    t.check(encode_oid_filter("507F1F77BCF86CD799439011") == "{\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"}}", "encode_oid_filter normalizes")
+    if _ = encode_document("not-valid", ["a": 1]) {
+      t.check(false, "encode_document invalid oid must fail")
+    } else _ {
+      t.check(true, "encode_document rejects invalid oid")
+    }
+    nested_op: Record = ["$ne": "archived"]
+    eq_f = encode_eq_filter(oid1, ["status": nested_op]) else e { panic(e.message()) }
+    t.check(eq_f.contains("\"status\":{\"$eq\":{\"$ne\":\"archived\"}}"), "encode_eq_filter wraps nested operators in $eq")
+    both_id = decode_doc_json("{\"id\":\"fake\",\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"}}") else e { panic(e.message()) }
+    real_id = if v = both_id.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(real_id == "507f1f77bcf86cd799439011", "_id always takes precedence over literal id")
+    nil
+  })
+
+  t.test("validate_uri and sanitize_error", () {
+    t.check(is_ok_store(validate_uri("mongodb://127.0.0.1:27017")), "mongodb:// ok")
+    t.check(is_ok_store(validate_uri("mongodb+srv://u:p@cluster.example.net/db")), "mongodb+srv:// ok")
+    bad = [
+      "",
+      "http://127.0.0.1:27017",
+      "mongodb://",
+      "mongodb+srv://",
+      "mongodb://u:p@",
+      "mongodb:///db",
+      "mongodb://:27017",
+      "mongodb://host:27017 ",
+      "mongodb://host:27017\n",
+      "mongodb://host\"bad",
+      "mongodb://host\\bad"
+    ]
+    all_bad = true
+    for u in bad {
+      if is_ok_store(validate_uri(u)) {
+        all_bad = false
+      }
+    }
+    t.check(all_bad, "all bad uris rejected")
+
+    t.check(sanitize_error("plain error") == "plain error", "no url")
+    t.check(sanitize_error("contact a@b.com") == "contact a@b.com", "no scheme")
+    t.check(sanitize_error("err mongodb://u:p@ss@host:27017/db") == "err mongodb://***@host:27017/db", "@ in password")
+    t.check(sanitize_error("a http://ok/1 b mongodb+srv://u:pw@c.net/db x@y") == "a http://ok/1 b mongodb+srv://***@c.net/db x@y", "second URL + trailing email")
+    t.check(sanitize_error("mongodb://host:27017/path@foo") == "mongodb://host:27017/path@foo", "@ after slash")
+    nil
+  })
+
+  t.test("map_mongo_error handles E11000 and sanitizes generic errors", () {
+    names = Hash(String, String).new()
+    names["uniq_users_email"] = "email"
+
+    t.check((index_name_from_err("E11000 duplicate key error collection: app.users index: uniq_users_email dup key: { email: \"a\" }") ?? "") == "uniq_users_email", "extract index name with dup key")
+    t.check((index_name_from_err("E11000 index: uniq_users_email ") ?? "") == "uniq_users_email", "extract index name with space")
+    t.check((index_name_from_err("E11000 index: uniq_users_email") ?? "") == "uniq_users_email", "extract index name at end")
+    no_idx = if _ = index_name_from_err("E11000 index: ") { false } else { true }
+    t.check(no_idx, "trailing empty index name returns nil")
+
+    e1 = map_mongo_error("E11000 duplicate key error collection: app.users index: uniq_users_email dup key: { email: \"a\" }", names)
+    t.check(e1.status == 422, "E11000 maps to 422")
+    has_email = if d = e1.details {
+      if v = d.get("email") {
+        switch v { case s: String { s == "already exists" } else { false } }
+      } else { false }
+    } else { false }
+    t.check(has_email, "E11000 maps index name to schema field")
+
+    e2 = map_mongo_error("duplicate key error unknown", names)
+    t.check(e2.status == 422, "duplicate key fallback maps to 422")
+
+    e3 = map_mongo_error("auth failed mongodb://root:secret@127.0.0.1:27017", names)
+    t.check(e3.status == 500 && e3.message() == "auth failed mongodb://***@127.0.0.1:27017", "generic error maps to sanitized 500")
+    nil
+  })
+
+  t.test("Extended JSON encode/decode round-trip for all AnyData types", () {
+    ts = time.from_unix_ms(1700000000123)
+    raw_bytes = "hello\u{0}bin".bytes
+    nested: Record = ["k": "v"]
+    arr: Array(AnyData) = [1, true, "x", nil]
+    doc: Record = [
+      "id": "ignored",
+      "_id": "ignored2",
+      "name": "Alice",
+      "age": 30,
+      "score": 9.5,
+      "active": true,
+      "empty": nil,
+      "created": ts,
+      "blob": raw_bytes,
+      "tags": arr,
+      "meta": nested
+    ]
+    oid = "507f1f77bcf86cd799439011"
+    encoded = encode_document(oid, doc) else e { panic("encode: ${e.message()}") }
+    t.check(encoded.contains("\"_id\":{\"$oid\":\"${oid}\"}"), "contains $oid")
+    t.check(encoded.contains("\"$numberLong\":\"30\""), "contains $numberLong")
+    t.check(encoded.contains("\"$date\":{\"$numberLong\":\"1700000000123\"}"), "contains $date")
+    t.check(encoded.contains("\"$binary\""), "contains $binary")
+    t.check(!encoded.contains("ignored"), "incoming id/_id stripped")
+
+    decoded = decode_doc_json(encoded) else e { panic("decode: ${e.message()}") }
+    id_ok = if v = decoded.get("id") { switch v { case s: String { s == oid } else { false } } } else { false }
+    age_ok = if v = decoded.get("age") { switch v { case n: Int { n == 30 } else { false } } } else { false }
+    score_ok = if v = decoded.get("score") { switch v { case f: Float64 { f == 9.5 } else { false } } } else { false }
+    ts_ok = if v = decoded.get("created") { switch v { case tm: time.Time { tm.unix_ms() == 1700000000123 } else { false } } } else { false }
+    bin_ok = if v = decoded.get("blob") { switch v { case bs: Bytes { bs.size == raw_bytes.size } else { false } } } else { false }
+    t.check(id_ok && age_ok && score_ok && ts_ok && bin_ok, "all Extended JSON types round-trip cleanly")
+
+    // Relaxed $date + $numberInt + $numberDouble + arrays
+    relaxed = "[{\"_id\":{\"$oid\":\"${oid}\"},\"n\":{\"$numberInt\":\"7\"},\"d\":{\"$numberDouble\":\"2.5\"},\"t\":{\"$date\":\"2024-01-02T03:04:05.000Z\"}}]"
+    docs = decode_docs_json(relaxed) else e { panic("decode array: ${e.message()}") }
+    t.check(docs.size == 1, "decoded 1 doc")
+    n_ok = if v = docs[0].get("n") { switch v { case n: Int { n == 7 } else { false } } } else { false }
+    d_ok = if v = docs[0].get("d") { switch v { case f: Float64 { f == 2.5 } else { false } } } else { false }
+    t_ok = if v = docs[0].get("t") { switch v { case tm: time.Time { tm.unix_ms() > 0 } else { false } } } else { false }
+    t.check(n_ok && d_ok && t_ok, "relaxed $date/$numberInt/$numberDouble decoded")
+
+    // Non-finite float rejected
+    nan_val = 0.0 / 0.0
+    if _ = encode_document(nil, ["x": nan_val]) {
+      t.check(false, "NaN must fail")
+    } else _ {
+      t.check(true, "NaN rejected")
+    }
+
+    // Update doc encoding ($set + $unset)
+    upd = encode_update_doc(["name": "Bob", "age": 31], ["note", "old"]) else e { panic("upd: ${e.message()}") }
+    t.check(upd.contains("\"$set\":{") && upd.contains("\"$unset\":{\"note\":\"\",\"old\":\"\"}"), "update doc has $set and $unset")
+
+    // Reply helpers
+    t.check(extract_reply_count("{\"matchedCount\":{\"$numberInt\":\"1\"}}", "matchedCount") == 1, "extract $numberInt count")
+    t.check(extract_reply_count("{\"deletedCount\":{\"$numberLong\":\"2\"}}", "deletedCount") == 2, "extract $numberLong count")
+    t.check(extract_reply_count("{\"n\":3}", "n") == 3, "extract plain int count")
+    t.check(extract_reply_count("bad json", "n") == 0, "invalid reply count -> 0")
+
+    fam_ok = switch decode_find_and_modify_value("{\"value\":{\"_id\":{\"$oid\":\"${oid}\"},\"a\":1},\"ok\":1}") {
+      case Record { true }
+      else { false }
+    }
+    t.check(fam_ok, "find_and_modify value decoded")
+    fam_nil = switch decode_find_and_modify_value("{\"value\":null,\"ok\":1}") {
+      case nil { true }
+      else { false }
+    }
+    t.check(fam_nil, "find_and_modify null value -> nil")
+
+    up_id = extract_uploaded_id("{\"_id\":{\"$oid\":\"${oid}\"}}") else e { panic(e.message()) }
+    t.check(up_id == oid, "extract_uploaded_id exact")
+
+    // Error paths on malformed JSON / invalid base64
+    if _ = decode_doc_json("not json") { t.check(false, "bad doc json") } else _ { t.check(true, "bad doc json rejected") }
+    if _ = decode_docs_json("{}") { t.check(false, "non-array json") } else _ { t.check(true, "non-array json rejected") }
+    if _ = decode_doc_json("{\"b\":{\"$binary\":{\"base64\":\"!!!\",\"subType\":\"00\"}}}") { t.check(false, "bad b64") } else _ { t.check(true, "bad base64 rejected") }
+    if _ = extract_uploaded_id("{}") { t.check(false, "missing _id") } else _ { t.check(true, "missing upload _id rejected") }
+    nil
+  })
+
+  t.finish()
+}

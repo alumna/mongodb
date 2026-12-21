@@ -1,0 +1,541 @@
+// Pure Extended-JSON <-> Record/AnyData codec, ObjectId helpers, URL/error
+// sanitization, and MongoDB error-to-ServiceError mapping for Alumna Mongo.
+
+import alumna.error { ServiceError, StoreError }
+import alumna.json_codec { decode_any, decode_record, decode_records, write_any }
+import alumna.types { AnyData, Record }
+import std.base64
+import std.hex
+import std.random
+import std.time
+
+pub fn is_valid_oid(s: String): Bool {
+  bs = s.bytes
+  if bs.size != 24 {
+    return false
+  }
+  for i in 0..24 {
+    b = bs[i]
+    is_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+    if !is_hex {
+      return false
+    }
+  }
+  true
+}
+
+// Generates a 24-hex MongoDB-layout ObjectId (4-byte unix seconds + 8 random bytes).
+pub fn new_oid: String {
+  sec = time.now().unix_ms() / 1000
+  rnd = random.bytes(8)
+  buf = Buf.new(12)
+  buf.push_byte((sec >> 24) & 255)
+  buf.push_byte((sec >> 16) & 255)
+  buf.push_byte((sec >> 8) & 255)
+  buf.push_byte(sec & 255)
+  buf.push_bytes(rnd)
+  hex.encode(buf.to_bytes())
+}
+
+fn find_scheme_sep(s: String, from: Int): Int {
+  bs = s.bytes
+  if bs.size < 3 {
+    return -1
+  }
+  i = from
+  limit = bs.size - 2
+  while i < limit {
+    if bs[i] == 58 && bs[i + 1] == 47 && bs[i + 2] == 47 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// Strips credentials (user:pass@) from every URL in error text, handling '@' inside
+// passwords and stopping at authority boundaries.
+pub fn sanitize_error(msg: String): String {
+  if !msg.contains("@") || !msg.contains("://") {
+    return msg
+  }
+  bs = msg.bytes
+  buf = Buf.new(bs.size)
+  pos = 0
+  while pos < bs.size {
+    sep = find_scheme_sep(msg, pos)
+    if sep < 0 {
+      buf.push_str(msg[pos..bs.size])
+      break
+    }
+    after = sep + 3
+    auth_end = after
+    while auth_end < bs.size {
+      b = bs[auth_end]
+      if b == 47 || b == 63 || b == 35 || b <= 32 {
+        break
+      }
+      auth_end += 1
+    }
+    last_at = -1
+    k = auth_end - 1
+    while k >= after {
+      if bs[k] == 64 {
+        last_at = k
+        break
+      }
+      k -= 1
+    }
+    if last_at >= after {
+      buf.push_str(msg[pos..after])
+      buf.push_str("***@")
+      buf.push_str(msg[(last_at + 1)..auth_end])
+    } else {
+      buf.push_str(msg[pos..auth_end])
+    }
+    pos = auth_end
+  }
+  buf.to_s()
+}
+
+pub fn validate_uri(uri: String): Void | StoreError {
+  if uri.size == 0 {
+    return StoreError { msg: "mongodb uri cannot be empty" }
+  }
+  bs = uri.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    if b <= 32 || b == 127 || b == 34 || b == 39 || b == 92 {
+      return StoreError { msg: "mongodb uri contains invalid characters" }
+    }
+  }
+  if !uri.starts_with("mongodb://") && !uri.starts_with("mongodb+srv://") {
+    return StoreError { msg: "mongodb uri must start with mongodb:// or mongodb+srv://" }
+  }
+  after = if uri.starts_with("mongodb+srv://") { 14 } else { 10 }
+  auth_end = after
+  while auth_end < bs.size {
+    b = bs[auth_end]
+    if b == 47 || b == 63 || b == 35 {
+      break
+    }
+    auth_end += 1
+  }
+  host_start = after
+  k = auth_end - 1
+  while k >= after {
+    if bs[k] == 64 {
+      host_start = k + 1
+      break
+    }
+    k -= 1
+  }
+  if host_start >= auth_end || bs[host_start] == 58 {
+    return StoreError { msg: "mongodb uri missing host" }
+  }
+}
+
+fn find_sub(s: String, sub: String): Int? {
+  if sub.size == 0 || sub.size > s.size {
+    return nil
+  }
+  sb = s.bytes
+  nb = sub.bytes
+  limit = sb.size - nb.size
+  for i in 0..(limit + 1) {
+    matched = true
+    for j in 0..nb.size {
+      if sb[i + j] != nb[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      return i
+    }
+  }
+  nil
+}
+
+pub fn index_name_from_err(msg: String): String? {
+  marker = " index: "
+  if idx = find_sub(msg, marker) {
+    from = idx + marker.size
+    if from >= msg.size {
+      return nil
+    }
+    rest = msg[from..msg.size]
+    stop = if d = find_sub(rest, " dup key") {
+      d
+    } else if sp = find_sub(rest, " ") {
+      sp
+    } else {
+      rest.size
+    }
+    name = rest[0..stop].strip()
+    if name.size > 0 {
+      return name
+    }
+  }
+  nil
+}
+
+pub fn map_mongo_error(msg: String, index_names: Hash(String, String)): ServiceError {
+  if msg.contains("E11000") || msg.contains("duplicate key") {
+    field = "error"
+    if idx_name = index_name_from_err(msg) {
+      if mapped = index_names.get(idx_name) {
+        field = mapped
+      }
+    }
+    details: Record = [field: "already exists"]
+    return ServiceError.unprocessable("Unique constraint violation", details)
+  }
+  ServiceError.internal(sanitize_error(msg))
+}
+
+pub fn write_json_str(buf: Buf, s: String): Void | ServiceError {
+  write_any(buf, s) else e { return ServiceError.bad_request(e.message()) }
+}
+
+pub fn write_extjson_any(buf: Buf, v: AnyData): Void | ServiceError {
+  switch v {
+    case nil {
+      buf.push_str("null")
+    }
+    case b: Bool {
+      buf.push_str(if b { "true" } else { "false" })
+    }
+    case n: Int {
+      buf.push_str("{\"$numberLong\":\"${n}\"}")
+    }
+    case f: Float64 {
+      if !f.is_finite() {
+        return ServiceError.bad_request("non-finite float value")
+      }
+      write_any(buf, f) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case s: String {
+      write_json_str(buf, s)?
+    }
+    case t: time.Time {
+      buf.push_str("{\"$date\":{\"$numberLong\":\"${t.unix_ms()}\"}}")
+    }
+    case bs: Bytes {
+      buf.push_str("{\"$binary\":{\"base64\":\"")
+      buf.push_str(bs.to_base64())
+      buf.push_str("\",\"subType\":\"00\"}}")
+    }
+    case arr: Array(AnyData) {
+      buf.push_byte(91) // '['
+      for i, item in arr {
+        if i > 0 {
+          buf.push_byte(44) // ','
+        }
+        write_extjson_any(buf, item)?
+      }
+      buf.push_byte(93) // ']'
+    }
+    case rec: Hash(String, AnyData) {
+      buf.push_byte(123) // '{'
+      first = true
+      for k, val in rec {
+        if !first {
+          buf.push_byte(44) // ','
+        }
+        first = false
+        write_json_str(buf, k)?
+        buf.push_byte(58) // ':'
+        write_extjson_any(buf, val)?
+      }
+      buf.push_byte(125) // '}'
+    }
+  }
+}
+
+pub fn normalize_oid(s: String): String {
+  bs = s.bytes
+  buf = Buf.new(bs.size)
+  for i in 0..bs.size {
+    b = bs[i]
+    buf.push_byte(if b >= 65 && b <= 70 { b + 32 } else { b })
+  }
+  buf.to_s()
+}
+
+pub fn encode_oid_filter(oid: String): String {
+  norm = normalize_oid(oid)
+  buf = Buf.new(40)
+  buf.push_str("{\"_id\":{\"$oid\":")
+  _ = write_json_str(buf, norm)
+  buf.push_str("}}")
+  buf.to_s()
+}
+
+pub fn encode_document(oid: String?, data: Record): String | ServiceError {
+  buf = Buf.new(128)
+  buf.push_byte(123) // '{'
+  first = true
+  if id = oid {
+    if !is_valid_oid(id) {
+      return ServiceError.bad_request("invalid ObjectId")
+    }
+    buf.push_str("\"_id\":{\"$oid\":\"${normalize_oid(id)}\"}")
+    first = false
+  }
+  for k, v in data {
+    if k == "id" || k == "_id" {
+      continue
+    }
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    first = false
+    write_json_str(buf, k)?
+    buf.push_byte(58) // ':'
+    write_extjson_any(buf, v)?
+  }
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+// Encodes an `_id` + literal equality filter (`{"_id":{"$oid":...},"k":{"$eq":v}}`)
+// so nested `$`-prefixed hashes inside `equals` values are matched literally, never as operators.
+pub fn encode_eq_filter(oid: String, equals: Record): String | ServiceError {
+  if !is_valid_oid(oid) {
+    return ServiceError.bad_request("invalid ObjectId")
+  }
+  buf = Buf.new(128)
+  buf.push_str("{\"_id\":{\"$oid\":\"${normalize_oid(oid)}\"}")
+  for k, v in equals {
+    if k == "id" || k == "_id" {
+      continue
+    }
+    buf.push_byte(44) // ','
+    write_json_str(buf, k)?
+    buf.push_str(":{\"$eq\":")
+    write_extjson_any(buf, v)?
+    buf.push_byte(125) // '}'
+  }
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+pub fn encode_update_doc(set_fields: Record, unset_paths: Array(String)): String | ServiceError {
+  buf = Buf.new(128)
+  buf.push_byte(123) // '{'
+  has_section = false
+  if set_fields.size > 0 {
+    buf.push_str("\"$set\":{")
+    first = true
+    for k, v in set_fields {
+      if !first {
+        buf.push_byte(44) // ','
+      }
+      first = false
+      write_json_str(buf, k)?
+      buf.push_byte(58) // ':'
+      write_extjson_any(buf, v)?
+    }
+    buf.push_byte(125) // '}'
+    has_section = true
+  }
+  if unset_paths.size > 0 {
+    if has_section {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"$unset\":{")
+    for i, path in unset_paths {
+      if i > 0 {
+        buf.push_byte(44) // ','
+      }
+      write_json_str(buf, path)?
+      buf.push_str(":\"\"")
+    }
+    buf.push_byte(125) // '}'
+  }
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+fn as_str_any(v: AnyData): String? {
+  switch v {
+    case s: String { s }
+    else { nil }
+  }
+}
+
+fn as_rec_any(v: AnyData): Record? {
+  switch v {
+    case h: Hash(String, AnyData) { h }
+    else { nil }
+  }
+}
+
+fn decode_extjson_rec(obj: Record): AnyData | ServiceError {
+  if obj.size == 1 {
+    if oid_v = obj.get("$oid") {
+      if s = as_str_any(oid_v) {
+        return s
+      }
+    }
+    if ni = obj.get("$numberInt") {
+      if s = as_str_any(ni) {
+        if n = s.to_i() {
+          return n
+        }
+      }
+    }
+    if nl = obj.get("$numberLong") {
+      if s = as_str_any(nl) {
+        if n = s.to_i() {
+          return n
+        }
+      }
+    }
+    if nd = obj.get("$numberDouble") {
+      if s = as_str_any(nd) {
+        if f = s.to_f() {
+          return f
+        }
+      }
+    }
+    if dt = obj.get("$date") {
+      if s = as_str_any(dt) {
+        if tm = time.Time.parse_iso(s) {
+          return tm
+        }
+      }
+      if dt_obj = as_rec_any(dt) {
+        if nl = dt_obj.get("$numberLong") {
+          if s = as_str_any(nl) {
+            if ms = s.to_i() {
+              return time.from_unix_ms(ms)
+            }
+          }
+        }
+      }
+    }
+    if bin = obj.get("$binary") {
+      if bin_obj = as_rec_any(bin) {
+        if b64_v = bin_obj.get("base64") {
+          if b64 = as_str_any(b64_v) {
+            decoded = b64.bytes.from_base64() else _ {
+              return ServiceError.internal("invalid base64 in MongoDB $binary field")
+            }
+            return decoded
+          }
+        }
+      }
+    }
+  }
+  out: Record = Hash(String, AnyData).new()
+  for k, v in obj {
+    out[k] = decode_extjson_any(v)?
+  }
+  out
+}
+
+pub fn decode_extjson_any(v: AnyData): AnyData | ServiceError {
+  switch v {
+    case arr: Array(AnyData) {
+      out: Array(AnyData) = []
+      for item in arr {
+        out.push(decode_extjson_any(item)?)
+      }
+      out
+    }
+    case obj: Hash(String, AnyData) {
+      decode_extjson_rec(obj)
+    }
+    else { v }
+  }
+}
+
+pub fn decode_doc_rec(obj: Record): Record | ServiceError {
+  rec: Record = Hash(String, AnyData).new()
+  for k, v in obj {
+    if k == "_id" {
+      continue
+    }
+    rec[k] = decode_extjson_any(v)?
+  }
+  if raw_id = obj.get("_id") {
+    rec["id"] = decode_extjson_any(raw_id)?
+  }
+  rec
+}
+
+pub fn decode_doc_json(raw: String): Record | ServiceError {
+  obj = decode_record(raw) else _ {
+    return ServiceError.internal("failed to parse MongoDB JSON document")
+  }
+  decode_doc_rec(obj)
+}
+
+pub fn decode_docs_json(raw: String): Array(Record) | ServiceError {
+  items = decode_records(raw) else _ {
+    return ServiceError.internal("failed to parse MongoDB JSON array")
+  }
+  out: Array(Record) = []
+  for obj in items {
+    out.push(decode_doc_rec(obj)?)
+  }
+  out
+}
+
+fn json_int_field(obj: Record, field: String): Int {
+  if v = obj.get(field) {
+    switch v {
+      case n: Int { return n }
+      case sub: Hash(String, AnyData) {
+        if ni = sub.get("$numberInt") {
+          if s = as_str_any(ni) {
+            if n = s.to_i() {
+              return n
+            }
+          }
+        }
+        if nl = sub.get("$numberLong") {
+          if s = as_str_any(nl) {
+            if n = s.to_i() {
+              return n
+            }
+          }
+        }
+      }
+      else { }
+    }
+  }
+  0
+}
+
+pub fn extract_reply_count(reply_json: String, field: String): Int {
+  obj = decode_record(reply_json) else _ { return 0 }
+  json_int_field(obj, field)
+}
+
+// Extracts the modified document from a `find_one_and_update` reply `{"value": {...}, "ok": 1}`.
+pub fn decode_find_and_modify_value(reply_json: String): Record? | ServiceError {
+  obj = decode_record(reply_json) else _ {
+    return ServiceError.internal("failed to parse find_and_modify reply")
+  }
+  if val = obj.get("value") {
+    switch val {
+      case doc: Hash(String, AnyData) { return decode_doc_rec(doc) }
+      else { return ServiceError.internal("unexpected find_and_modify value type") }
+    }
+  }
+  nil
+}
+
+// Extracts the 24-hex id from a GridFS upload reply `{"_id": {"$oid": "..."}}`.
+pub fn extract_uploaded_id(reply_json: String): String | ServiceError {
+  rec = decode_doc_json(reply_json)?
+  if id_v = rec.get("id") {
+    if s = as_str_any(id_v) {
+      return s
+    }
+  }
+  ServiceError.internal("GridFS upload reply missing _id")
+}

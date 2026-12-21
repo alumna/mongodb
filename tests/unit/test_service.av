@@ -1,0 +1,201 @@
+// Bottom-up offline unit tests for alumna_mongo.service and alumna_mongo facade
+// using an injectable MongoRunner (zero network / Docker required).
+
+import alumna.context { Context, ParamsView }
+import alumna.error { ServiceError }
+import alumna.schema { Method, Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo
+import alumna_mongo.service { MongoRunner, MongoService }
+import mongo
+import std.sync
+import std.testing
+
+class FakeMongoLog {
+  pub calls: Array(String) = []
+  pub find_reply: String = "[]"
+  pub replace_reply: String = "{\"matchedCount\":{\"$numberInt\":\"1\"}}"
+  pub fam_reply: String = "{\"value\":{\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"},\"name\":\"Updated\"},\"ok\":1}"
+  pub delete_reply: String = "{\"deletedCount\":{\"$numberInt\":\"1\"}}"
+  pub fail_insert_dup: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+  oid = "507f1f77bcf86cd799439011"
+  schema = Schema.new().str("email", unique: true).str("name", required: false)
+
+  t.test("MongoService offline CRUD, patch_where, create_indexes, and E11000 mapping", () {
+    log_mu = sync.Mutex(FakeMongoLog).new(FakeMongoLog.new())
+    runner = MongoRunner.new(
+      (f: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("find:${f}|${o}")
+          st.find_reply
+        }
+      },
+      (doc: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("insert:${doc}|${o}")
+          if st.fail_insert_dup {
+            st.fail_insert_dup = false
+            return mongo.MongoError { msg: "E11000 duplicate key error collection: test.users index: uniq_users_email dup key: { email: \"a@b.c\" }" }
+          }
+          "{\"insertedCount\":{\"$numberInt\":\"1\"}}"
+        }
+      },
+      (f: String, rep: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("replace:${f}|${rep}|${o}")
+          st.replace_reply
+        }
+      },
+      (f: String, u: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("fam:${f}|${u}|${o}")
+          st.fam_reply
+        }
+      },
+      (f: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("delete:${f}|${o}")
+          st.delete_reply
+        }
+      },
+      (k: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("index:${k}|${o}")
+          "{\"ok\":1}"
+        }
+      }
+    )
+
+    svc = MongoService.from_runner(runner, database: "test", collection: "users", schema: schema, max_limit: 50) else e {
+      panic(e.message())
+    }
+    as_svc = svc.to_service()
+
+    // create_indexes
+    as_svc.create_indexes() else e { panic(e.message()) }
+    t.check(log_mu.with (st): Bool { st.calls.size == 1 && st.calls[0].starts_with("index:{\"email\":1}") }, "create_indexes called")
+
+    // create
+    c_ctx = Context.new("/users", Method.create)
+    c_ctx.data = ["email": "a@b.c", "name": "Alice"]
+    created = (as_svc.create_fn)(c_ctx) else e { panic(e.message()) }
+    created_id = if v = created.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(alumna_mongo.is_valid_oid(created_id), "create returns valid 24-hex id")
+
+    // create duplicate -> 422 with email field
+    log_mu.with (st) { st.fail_insert_dup = true }
+    dup_status = switch (as_svc.create_fn)(c_ctx) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(dup_status == 422, "duplicate key mapped to 422")
+
+    // get (valid, invalid oid, missing id, not found)
+    log_mu.with (st) { st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\",\"name\":\"Alice\"}]" }
+    g_ctx = Context.new("/users/${oid}", Method.get, id: oid)
+    got_ok = switch (as_svc.get_fn)(g_ctx) {
+      case Record { true }
+      else { false }
+    }
+    t.check(got_ok, "get returns record")
+
+    g_bad = Context.new("/users/bad", Method.get, id: "bad")
+    bad_nil = switch (as_svc.get_fn)(g_bad) {
+      case nil { true }
+      else { false }
+    }
+    t.check(bad_nil, "invalid oid get -> nil")
+
+    log_mu.with (st) { st.find_reply = "[]" }
+    empty_nil = switch (as_svc.get_fn)(g_ctx) {
+      case nil { true }
+      else { false }
+    }
+    t.check(empty_nil, "empty find get -> nil")
+
+    // find
+    log_mu.with (st) { st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\"}]" }
+    f_ctx = Context.new("/users", Method.find)
+    found = (as_svc.find_fn)(f_ctx) else e { panic(e.message()) }
+    t.check(found.size == 1, "find returns 1 record")
+
+    // find with $limit=0 short-circuits to [] without querying MongoDB
+    calls_before = log_mu.with (st): Int { st.calls.size }
+    f0_ctx = Context.new("/users", Method.find, params: ParamsView.new([("$limit", "0")]))
+    found0 = (as_svc.find_fn)(f0_ctx) else e { panic(e.message()) }
+    t.check(found0.size == 0 && log_mu.with (st): Int { st.calls.size } == calls_before, "$limit=0 short-circuits without calling exec_find")
+
+    // create rejects $ and dotted keys
+    c_bad = Context.new("/users", Method.create)
+    c_bad.data = ["$bad": 1]
+    t.check((switch (as_svc.create_fn)(c_bad) { case e: ServiceError { e.status } else { 0 } }) == 400, "create rejects $ key")
+
+    // update normalizes uppercase ObjectId
+    u_upper = Context.new("/users/507F1F77BCF86CD799439011", Method.update, id: "507F1F77BCF86CD799439011")
+    u_upper.data = ["email": "a@b.c", "name": "Upper"]
+    up_rec = (as_svc.update_fn)(u_upper) else e { panic(e.message()) }
+    up_id = if v = up_rec.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(up_id == "507f1f77bcf86cd799439011", "update normalizes oid to lowercase")
+
+    // update (ok, 404 matched 0, missing id, bad oid)
+    u_ctx = Context.new("/users/${oid}", Method.update, id: oid)
+    u_ctx.data = ["email": "a@b.c", "name": "Alice2"]
+    updated = (as_svc.update_fn)(u_ctx) else e { panic(e.message()) }
+    u_name = if v = updated.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(u_name == "Alice2", "update returns updated record")
+
+    log_mu.with (st) { st.replace_reply = "{\"matchedCount\":{\"$numberInt\":\"0\"}}" }
+    t.check((switch (as_svc.update_fn)(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "update matched 0 -> 404")
+
+    // patch (normal, empty no-op patch, 404 null value)
+    p_ctx = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_ctx.data = ["name": "Updated"]
+    patched = (as_svc.patch_fn)(p_ctx) else e { panic(e.message()) }
+    p_name = if v = patched.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(p_name == "Updated", "patch returns modified doc")
+
+    p_noop = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_noop.data = Hash(String, AnyData).new()
+    _ = (as_svc.patch_fn)(p_noop) else e { panic(e.message()) }
+    t.check(true, "empty patch falls back to find_one")
+
+    log_mu.with (st) { st.fam_reply = "{\"value\":null,\"ok\":1}" }
+    t.check((switch (as_svc.patch_fn)(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch null value -> 404")
+
+    // patch_where
+    log_mu.with (st) { st.fam_reply = "{\"value\":{\"_id\":{\"$oid\":\"${oid}\"},\"name\":\"Conditional\"},\"ok\":1}" }
+    pw = svc.patch_where(p_ctx, ["email": "a@b.c"]) else e { panic(e.message()) }
+    pw_name = if v = pw.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(pw_name == "Conditional", "patch_where returns updated doc")
+
+    // remove (ok, 404 deleted 0)
+    r_ctx = Context.new("/users/${oid}", Method.remove, id: oid)
+    (as_svc.remove_fn)(r_ctx) else e { panic(e.message()) }
+    log_mu.with (st) { st.delete_reply = "{\"deletedCount\":{\"$numberInt\":\"0\"}}" }
+    t.check((switch (as_svc.remove_fn)(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "remove deleted 0 -> 404")
+    nil
+  })
+
+  t.test("connect and from_env validation errors", () {
+    if _ = alumna_mongo.connect("http://bad") {
+      t.check(false, "bad uri must fail")
+    } else _ {
+      t.check(true, "connect rejects bad uri")
+    }
+    if _ = alumna_mongo.from_env("ALUMNA_MONGO_NONEXISTENT_ENV_XYZ") {
+      t.check(false, "missing env must fail")
+    } else _ {
+      t.check(true, "from_env rejects missing env")
+    }
+    nil
+  })
+
+  t.finish()
+}

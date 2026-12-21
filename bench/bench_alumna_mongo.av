@@ -1,0 +1,85 @@
+// Release benchmark for alumna_mongo against live MongoDB 8 (rs0):
+// create, get, find, patch, and 8-thread concurrent get.
+
+import alumna { Context, Method, Schema, ServiceError }
+import alumna_mongo
+import std.process
+import std.time
+
+fn main {
+  uri = process.env("ALUMNA_MONGO_URI") ?? "mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true"
+  m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+  defer m.close()
+
+  schema = Schema.new().str("name").int("n")
+  coll = "bench_${alumna_mongo.new_oid()}"
+  svc = m.service("alumna_mongo_bench", coll, schema: schema) else e { panic(e.message()) }
+
+  // 1. create
+  n_ops = 2000
+  ids: Array(String) = []
+  t0 = time.now()
+  for i in 0..n_ops {
+    ctx = Context.new("/items", Method.create)
+    ctx.data = ["name": "item", "n": i]
+    r = svc.create(ctx) else e { panic(e.message()) }
+    if v = r.get("id") {
+      switch v {
+        case s: String { ids.push(s) }
+        else { }
+      }
+    }
+  }
+  dt_create = time.now().diff_ms(t0)
+  create_ops = if dt_create > 0 { n_ops * 1000 / dt_create } else { 0 }
+
+  // 2. get
+  t1 = time.now()
+  for i in 0..n_ops {
+    ctx = Context.new("/items/${ids[i]}", Method.get, id: ids[i])
+    switch svc.get(ctx) {
+      case e: ServiceError { panic(e.message()) }
+      else { }
+    }
+  }
+  dt_get = time.now().diff_ms(t1)
+  get_ops = if dt_get > 0 { n_ops * 1000 / dt_get } else { 0 }
+
+  // 3. patch
+  t2 = time.now()
+  for i in 0..n_ops {
+    ctx = Context.new("/items/${ids[i]}", Method.patch, id: ids[i])
+    ctx.data = ["n": i + 1]
+    _ = svc.patch(ctx) else e { panic(e.message()) }
+  }
+  dt_patch = time.now().diff_ms(t2)
+  patch_ops = if dt_patch > 0 { n_ops * 1000 / dt_patch } else { 0 }
+
+  // 4. 8-thread concurrent get
+  per_t = 500
+  target_id = ids[0]
+  t3 = time.now()
+  handles: Array(JoinHandle(Int)) = []
+  for _ti in 0..8 {
+    handles.push(spawn {
+      ok = 0
+      for _k in 0..per_t {
+        ctx = Context.new("/items/${target_id}", Method.get, id: target_id)
+        if _ = svc.get(ctx) {
+          ok += 1
+        } else _ {
+        }
+      }
+      ok
+    })
+  }
+  total_mt = 0
+  for h in handles {
+    n = h.join() else _ { panic("join") }
+    total_mt += n
+  }
+  dt_mt = time.now().diff_ms(t3)
+  mt8_ops = if dt_mt > 0 { total_mt * 1000 / dt_mt } else { 0 }
+
+  print("create=${create_ops} ops/s (${dt_create}ms) | get=${get_ops} ops/s (${dt_get}ms) | patch=${patch_ops} ops/s (${dt_patch}ms) | mt8_get=${mt8_ops} ops/s (${dt_mt}ms)\n")
+}

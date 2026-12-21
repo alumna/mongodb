@@ -1,0 +1,15 @@
+// Single-import facade for Alumna MongoDB Adapter.
+// Usage: `import alumna_mongo`
+
+import alumna.error { StoreError }
+pub import alumna_mongo.codec { is_valid_oid, new_oid, sanitize_error, validate_uri }
+pub import alumna_mongo.query { IndexPlan, IndexSpec }
+pub import alumna_mongo.service { Mongo, MongoChangeStream, MongoGridFS, MongoRunner, MongoService, MongoTx }
+
+pub fn connect(uri: String = "mongodb://127.0.0.1:27017"): Mongo | StoreError {
+  Mongo.connect(uri)
+}
+
+pub fn from_env(var_name: String = "MONGODB_URI"): Mongo | StoreError {
+  Mongo.from_env(var_name)
+}
