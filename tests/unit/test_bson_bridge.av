@@ -1,0 +1,88 @@
+// Regression tests for alumna-mongo BSON bridge, extended query ops, and audit fixes.
+
+import alumna.error { ServiceError }
+import alumna.query { Query }
+import alumna.schema { Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo.bson_bridge { decode_record_bson, encode_oid_filter_bson, encode_record_bson, encode_session_opts_bson, extract_bson_count }
+import alumna_mongo.query { build_query_filter_json, is_safe_field_path }
+import bson { BsonIter, BsonWriter, ObjectId, type_int64 }
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("BSON bridge roundtrip, Int64 encoding, _id precedence, NUL/depth guards", () {
+    oid = "507f1f77bcf86cd799439011"
+    rec: Record = ["name": "Ada", "age": 34, "active": true, "score": 98.5]
+    raw = encode_record_bson(oid, rec) else e { panic(e.message()) }
+    dec = decode_record_bson(raw) else e { panic(e.message()) }
+    t.check_eq(switch dec.get("id") { case s: String { s } else { "" } }, oid, "oid roundtrip")
+    t.check_eq(switch dec.get("age") { case n: Int { n } else { -1 } }, 34, "int roundtrip")
+
+    // Verify Int is encoded as BSON Int64 (tag 0x12) for partial unique index compatibility
+    it = BsonIter.open(raw) else e { panic(e.message()) }
+    age_tag = 0
+    while true {
+      more = it.next() else e { panic(e.message()) }
+      if !more { break }
+      k = it.key() else _ { "" }
+      if k == "age" { age_tag = it.tag }
+    }
+    t.check_eq(age_tag, type_int64, "small Int encoded as BSON Int64 (long)")
+
+    // Literal "id" field after _id must not overwrite _id
+    oid_obj = ObjectId.parse(oid) else e { panic(e.message()) }
+    w = BsonWriter.new(64)
+    st = w.begin_doc()
+    w.write_oid("_id", oid_obj) else e { panic(e.message()) }
+    w.write_string("id", "forged") else e { panic(e.message()) }
+    w.end_doc(st) else e { panic(e.message()) }
+    dec2 = decode_record_bson(w.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(switch dec2.get("id") { case s: String { s } else { "" } }, oid, "_id takes precedence over literal id")
+
+    // Embedded NUL in Array/Hash key rejected (BSON cstring injection guard)
+    arr: Array(AnyData) = [1]
+    bad_rec: Record = ["a\u{0}b": arr]
+    if _ = encode_record_bson(oid, bad_rec) { t.fail("NUL key in array") } else _ { t.check(true, "NUL key in array rejected") }
+    sub: Record = ["x": 1]
+    bad_rec2: Record = ["a\u{0}b": sub]
+    if _ = encode_record_bson(oid, bad_rec2) { t.fail("NUL key in hash") } else _ { t.check(true, "NUL key in hash rejected") }
+    t.check(!is_safe_field_path("a\u{0}b", true), "is_safe_field_path rejects NUL byte")
+
+    // Session opts and extract_bson_count
+    t.check_eq(encode_session_opts_bson(0).size, 0, "session_id 0 -> empty bytes")
+    t.check(encode_session_opts_bson(7).size > 5, "session_id 7 -> BSON doc")
+    flt = encode_oid_filter_bson(oid) else e { panic(e.message()) }
+    t.check(flt.size == 22, "oid filter BSON is 22 bytes")
+
+    rw = BsonWriter.new(32)
+    rst = rw.begin_doc()
+    rw.write_int32("matchedCount", 3) else e { panic(e.message()) }
+    rw.end_doc(rst) else e { panic(e.message()) }
+    t.check_eq(extract_bson_count(rw.to_bytes(), "matchedCount"), 3, "extract_bson_count reads matchedCount")
+    nil
+  })
+
+  t.test("Extended query ops ($regex, $exists, $contains, $or) and duplicate-op $and wrapping", () {
+    sc = Schema.new().str("name").int("score")
+
+    // Combining $contains and $regex on the same field wraps both in $and (no duplicate $regex key)
+    q_dup = Query.parse([("name[$contains]", "foo.bar"), ("name[$regex]", "^foo")])
+    f_dup = build_query_filter_json(q_dup, sc) else e { panic(e.message()) }
+    t.check(f_dup.starts_with("{\"$and\":["), "$contains + $regex wrapped in $and")
+    t.check(f_dup.contains("foo\\\\.bar"), "$contains escapes regex metacharacters")
+
+    // $or + base filter combined cleanly
+    q_or = Query.parse([("name[$exists]", "true"), ("$or[0][name]", "Ada"), ("$or[1][score][$gte]", "90")])
+    f_or = build_query_filter_json(q_or, sc) else e { panic(e.message()) }
+    t.check(f_or.contains("\"$or\":[") && f_or.contains("\"$exists\":true"), "$or and $exists encoded")
+
+    // Embedded NUL in $contains / $regex rejected with 400
+    q_nul = Query.parse([("name[$contains]", "a\u{0}b")])
+    if _ = build_query_filter_json(q_nul, sc) { t.fail("NUL contains") } else e { t.check_eq(e.status, 400, "NUL in $contains -> 400") }
+    nil
+  })
+
+  t.finish()
+}

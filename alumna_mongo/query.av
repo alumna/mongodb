@@ -38,6 +38,9 @@ pub fn is_safe_field_path(path: String, allow_dots: Bool): Bool {
   seg_start = 0
   i = 0
   while i <= bs.size {
+    if i < bs.size && bs[i] == 0 {
+      return false
+    }
     if i == bs.size || bs[i] == 46 {
       if i == seg_start {
         return false
@@ -108,18 +111,82 @@ fn write_operand(buf: Buf, v: AnyData, is_id: Bool): Void | ServiceError {
   write_extjson_any(buf, v)
 }
 
+fn mongo_op_name(c: TypedCondition): String {
+  if c.op == Op.contains_op {
+    switch c.val {
+      case String { return "$regex" }
+      else { return "$eq" }
+    }
+  }
+  c.op.to_s()
+}
+
 fn has_duplicate_op(conds: Array(TypedCondition)): Bool {
   if conds.size <= 1 {
     return false
   }
   for i in 0..conds.size {
+    op_i = mongo_op_name(conds[i])
     for j in (i + 1)..conds.size {
-      if conds[i].op == conds[j].op {
+      if op_i == mongo_op_name(conds[j]) {
         return true
       }
     }
   }
   false
+}
+
+fn has_nul_byte(s: String): Bool {
+  for b in s.bytes {
+    if b == 0 {
+      return true
+    }
+  }
+  false
+}
+
+fn escape_regex_literal(s: String): String {
+  buf = Buf.new(s.size + 8)
+  for b in s.bytes {
+    if b == 46 || b == 94 || b == 36 || b == 42 || b == 43 || b == 63 || b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 || b == 92 || b == 124 {
+      buf.push_byte(92)
+    }
+    buf.push_byte(b)
+  }
+  buf.to_s()
+}
+
+fn write_condition_pair(buf: Buf, c: TypedCondition, is_id: Bool): Void | ServiceError {
+  if c.op == Op.contains_op {
+    switch c.val {
+      case s: String {
+        if has_nul_byte(s) {
+          return ServiceError.bad_request("$contains pattern cannot contain NUL byte")
+        }
+        buf.push_str("\"$regex\":")
+        write_json_str(buf, escape_regex_literal(s))?
+        return
+      }
+      else {
+        buf.push_str("\"$eq\":")
+        write_operand(buf, c.val, is_id)?
+        return
+      }
+    }
+  }
+  if c.op == Op.regex_op {
+    switch c.val {
+      case s: String {
+        if has_nul_byte(s) {
+          return ServiceError.bad_request("$regex pattern cannot contain NUL byte")
+        }
+      }
+      else { }
+    }
+  }
+  write_json_str(buf, c.op.to_s())?
+  buf.push_byte(58) // ':'
+  write_operand(buf, c.val, is_id)
 }
 
 pub fn build_filter_json(
@@ -153,9 +220,7 @@ pub fn build_filter_json(
         buf.push_byte(123) // '{'
         write_json_str(buf, mongo_field)?
         buf.push_str(":{")
-        write_json_str(buf, c.op.to_s())?
-        buf.push_byte(58) // ':'
-        write_operand(buf, c.val, is_id)?
+        write_condition_pair(buf, c, is_id)?
         buf.push_str("}}")
       }
     }
@@ -184,15 +249,37 @@ pub fn build_filter_json(
         if i > 0 {
           buf.push_byte(44) // ','
         }
-        write_json_str(buf, c.op.to_s())?
-        buf.push_byte(58) // ':'
-        write_operand(buf, c.val, is_id)?
+        write_condition_pair(buf, c, is_id)?
       }
       buf.push_byte(125) // '}'
     }
   }
   buf.push_byte(125) // '}'
   buf.to_s()
+}
+
+pub fn build_query_filter_json(q: Query, schema: Schema?): String | ServiceError {
+  typed = q.typed_filters(schema)?
+  or_groups = q.typed_or_groups(schema)?
+  base_json = build_filter_json(typed, schema)?
+  if or_groups.size == 0 {
+    return base_json
+  }
+  or_buf = Buf.new(128)
+  or_buf.push_str("{\"$or\":[")
+  for i, grp in or_groups {
+    if i > 0 {
+      or_buf.push_byte(44)
+    }
+    g_json = build_filter_json(grp, schema)?
+    or_buf.push_str(g_json)
+  }
+  or_buf.push_str("]}")
+  or_json = or_buf.to_s()
+  if typed.size == 0 {
+    return or_json
+  }
+  "{\"$and\":[${base_json},${or_json}]}"
 }
 
 pub fn effective_limit(q: Query, max_limit: Int?): Int? {

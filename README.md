@@ -143,10 +143,10 @@ if ev = cs.next() else e { panic(e.message()) } {
 
 | Workload | Throughput (ops/s) | Notes |
 | --- | --- | --- |
-| `create` (single-thread) | **239 ops/s** | Single-`Buf` Extended JSON + journaled `rs0` `w:majority` `insert_one` |
-| `get` (single-thread) | **3,236 ops/s** | Direct `_id` `$oid` filter + Extended JSON decode |
-| `patch` (single-thread) | **221 ops/s** | Single-RTT atomic `find_one_and_update` (`returnDocument: "After"`) |
-| `mt8_get` (8 threads) | **17,777 ops/s** | Shared `const class MongoService` over `mongo.Pool` (**5.5×** 1T scaling) |
+| `create` (single-thread) | **208 ops/s** | Direct pure-Avant BSON `Bytes` (`avant-bson`) + journaled `rs0` `w:majority` `insert_one_bson` |
+| `get` (single-thread) | **3,490 ops/s** | Direct `_id` BSON `ObjectId` filter + zero-copy `BsonIter` decode (+7.8% vs Extended JSON) |
+| `patch` (single-thread) | **204 ops/s** | Single-RTT atomic `find_one_and_update` (`returnDocument: "After"`) |
+| `mt8_get` (8 threads) | **18,099 ops/s** | Shared `const class MongoService` over `mongo.Pool` (**5.2×** 1T scaling) |
 
 ## Testing & Coverage
 

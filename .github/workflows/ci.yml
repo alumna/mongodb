@@ -27,7 +27,7 @@ jobs:
 
       - name: Install Avant
         run: |
-          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.85.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
           mkdir -p "$HOME/.avant"
           tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
           echo "$HOME/.avant/bin" >> "$GITHUB_PATH"

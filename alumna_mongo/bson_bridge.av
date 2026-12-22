@@ -1,0 +1,253 @@
+// Direct Alumna Record <-> pure-Avant BSON 1.1 bridge (zero JSON parsing/formatting).
+
+import alumna.error { ServiceError }
+import alumna.types { AnyData, Record }
+import bson {
+  Binary,
+  BsonIter,
+  BsonValue,
+  BsonWriter,
+  DateTime,
+  Document,
+  ObjectId,
+  decode,
+  subtype_generic,
+  type_array,
+  type_binary,
+  type_bool,
+  type_datetime,
+  type_document,
+  type_double,
+  type_int32,
+  type_int64,
+  type_null,
+  type_oid,
+  type_string
+}
+import std.time
+
+const max_bson_depth = 128
+
+fn validate_bson_key(key: String): Void | ServiceError {
+  if !key.is_utf8() {
+    return ServiceError.bad_request("invalid UTF-8 in BSON key")
+  }
+  for b in key.bytes {
+    if b == 0 {
+      return ServiceError.bad_request("BSON key cannot contain embedded NUL byte")
+    }
+  }
+}
+
+fn write_any_to_bson(w: BsonWriter, key: String, val: AnyData, depth: Int = 0): Void | ServiceError {
+  if depth > max_bson_depth {
+    return ServiceError.bad_request("BSON maximum nesting depth exceeded")
+  }
+  switch val {
+    case nil {
+      w.write_null(key) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case b: Bool {
+      w.write_bool(key, b) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case n: Int {
+      // Unconditionally encode Int as BSON Int64 ("long") to match Extended JSON
+      // and partial unique index `$type: "long"` predicates.
+      w.write_int64(key, n) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case f: Float64 {
+      if !f.is_finite() {
+        return ServiceError.bad_request("non-finite float is not supported")
+      }
+      w.write_double(key, f) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case s: String {
+      w.write_string(key, s) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case tm: time.Time {
+      w.write_datetime(key, DateTime.from_time(tm)) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case bs: Bytes {
+      w.write_binary(key, Binary.of(bs, subtype: subtype_generic)) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case arr: Array(AnyData) {
+      validate_bson_key(key)?
+      w.buf.push_byte(type_array)
+      w.buf.push_str(key)
+      w.buf.push_byte(0)
+      st = w.begin_doc()
+      for i, item in arr {
+        write_any_to_bson(w, "${i}", item, depth + 1)?
+      }
+      w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+    }
+    case h: Hash(String, AnyData) {
+      validate_bson_key(key)?
+      w.buf.push_byte(type_document)
+      w.buf.push_str(key)
+      w.buf.push_byte(0)
+      st = w.begin_doc()
+      for k, v in h {
+        write_any_to_bson(w, k, v, depth + 1)?
+      }
+      w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+    }
+  }
+}
+
+pub fn encode_oid_filter_bson(oid_hex: String): Bytes | ServiceError {
+  oid = ObjectId.parse(oid_hex) else e { return ServiceError.bad_request(e.message()) }
+  w = BsonWriter.new(24)
+  st = w.begin_doc()
+  w.write_oid("_id", oid) else e { return ServiceError.bad_request(e.message()) }
+  w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+  w.to_bytes()
+}
+
+pub fn encode_session_opts_bson(session_id: Int): Bytes {
+  if session_id <= 0 {
+    return "".bytes
+  }
+  w = BsonWriter.new(32)
+  st = w.begin_doc()
+  _ = w.write_int64("$sessionId", session_id)
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+pub fn encode_record_bson(oid_hex: String, data: Record): Bytes | ServiceError {
+  oid = ObjectId.parse(oid_hex) else e { return ServiceError.bad_request(e.message()) }
+  w = BsonWriter.new(128)
+  st = w.begin_doc()
+  w.write_oid("_id", oid) else e { return ServiceError.bad_request(e.message()) }
+  for k, v in data {
+    if k == "id" || k == "_id" {
+      continue
+    }
+    write_any_to_bson(w, k, v)?
+  }
+  w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+  w.to_bytes()
+}
+
+fn bson_val_to_any(v: BsonValue): AnyData {
+  switch v {
+    case null_val { nil }
+    case bool_val (b) { b }
+    case int32 (n) { n }
+    case int64 (n) { n }
+    case double (f) { f }
+    case str (s) { s }
+    case oid (o) { o.to_hex() }
+    case datetime (dt) { dt.to_time() }
+    case bin (b) { b.data }
+    case doc (d) { bson_doc_to_record(d, false) }
+    case arr (xs) {
+      out: Array(AnyData) = []
+      out.reserve(xs.size)
+      for item in xs {
+        out.push(bson_val_to_any(item))
+      }
+      out
+    }
+    else { nil }
+  }
+}
+
+fn bson_doc_to_record(d: Document, map_id: Bool): Record {
+  rec: Record = Hash(String, AnyData).new()
+  has_oid = false
+  oid_val: AnyData = nil
+  for i in 0..d.keys.size {
+    k = d.keys[i]
+    v = d.vals[i]
+    if map_id && k == "_id" {
+      has_oid = true
+      oid_val = bson_val_to_any(v)
+    } else {
+      rec[k] = bson_val_to_any(v)
+    }
+  }
+  if has_oid {
+    rec["id"] = oid_val
+  }
+  rec
+}
+
+pub fn decode_record_bson(raw: Bytes): Record | ServiceError {
+  it = BsonIter.open(raw) else e {
+    return ServiceError.internal("failed to decode BSON document: ${e.message()}")
+  }
+  rec: Record = Hash(String, AnyData).new()
+  has_oid = false
+  oid_val: AnyData = nil
+  while true {
+    more = it.next() else e {
+      return ServiceError.internal("failed to decode BSON document: ${e.message()}")
+    }
+    if !more {
+      break
+    }
+    k = it.key() else e {
+      return ServiceError.internal("failed to decode BSON key: ${e.message()}")
+    }
+    val: AnyData = nil
+    if it.tag == type_oid {
+      o = it.read_oid() else e { return ServiceError.internal(e.message()) }
+      val = o.to_hex()
+    } else if it.tag == type_string {
+      s = it.read_str() else e { return ServiceError.internal(e.message()) }
+      val = s
+    } else if it.tag == type_int32 {
+      n = it.read_i32() else e { return ServiceError.internal(e.message()) }
+      val = n
+    } else if it.tag == type_int64 {
+      n = it.read_i64() else e { return ServiceError.internal(e.message()) }
+      val = n
+    } else if it.tag == type_double {
+      f = it.read_f64() else e { return ServiceError.internal(e.message()) }
+      val = f
+    } else if it.tag == type_bool {
+      b = it.read_bool() else e { return ServiceError.internal(e.message()) }
+      val = b
+    } else if it.tag == type_null {
+      val = nil
+    } else {
+      // Fallback to full Document decode for nested docs, arrays, datetimes, binaries
+      full = decode(raw) else e {
+        return ServiceError.internal("failed to decode BSON document: ${e.message()}")
+      }
+      return bson_doc_to_record(full, true)
+    }
+    if k == "_id" {
+      has_oid = true
+      oid_val = val
+    } else {
+      rec[k] = val
+    }
+  }
+  if has_oid {
+    rec["id"] = oid_val
+  }
+  rec
+}
+
+pub fn extract_bson_count(reply_bson: Bytes, key: String): Int {
+  it = BsonIter.open(reply_bson) else _ { return 0 }
+  while true {
+    more = it.next() else _ { return 0 }
+    if !more {
+      break
+    }
+    k = it.key() else _ { return 0 }
+    if k == key {
+      if it.tag == type_int32 {
+        return it.read_i32() else _ { 0 }
+      }
+      if it.tag == type_int64 {
+        return it.read_i64() else _ { 0 }
+      }
+    }
+  }
+  0
+}

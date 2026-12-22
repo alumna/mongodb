@@ -3,8 +3,9 @@ name = "alumna_mongo"
 version = "0.1.0"
 
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9" }
-mongo = { git = "https://github.com/avant-lang/mongodb.git", rev = "8b1bc76189c7e8fdf5b5aa8239eab282575ea8b9" }
+alumna = { git = "https://github.com/avant-lang/backend.git", rev = "35f64fc35427e658ce786732ade9782f0079c04f" }
+mongo = { git = "https://github.com/avant-lang/mongodb.git", rev = "5b38bcc213a227d0b37e07da3be22b963eeb6c24" }
+bson = { git = "https://github.com/avant-lang/bson.git", rev = "d3fcceca841fc5cb1453873e068afe57dfa0f5ea" }
 
 [link]
 mongo = "source"

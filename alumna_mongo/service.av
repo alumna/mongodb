@@ -3,9 +3,17 @@
 
 import alumna.context { Context }
 import alumna.error { ServiceError, StoreError }
+import alumna.query { TypedCondition }
 import alumna.schema { Schema }
 import alumna.service { Service }
 import alumna.types { AnyData, Record }
+import alumna_mongo.bson_bridge {
+  decode_record_bson,
+  encode_oid_filter_bson,
+  encode_record_bson,
+  encode_session_opts_bson,
+  extract_bson_count
+}
 import alumna_mongo.codec {
   decode_doc_json,
   decode_docs_json,
@@ -29,6 +37,7 @@ import alumna_mongo.query {
   IndexSpec,
   build_filter_json,
   build_find_opts_json,
+  build_query_filter_json,
   effective_limit,
   extract_unset_paths,
   prepare_indexes,
@@ -146,6 +155,12 @@ pub const class MongoService {
   }
 
   fn map_err(e: mongo.MongoError): ServiceError {
+    if e.is_duplicate_key() {
+      return map_mongo_error("E11000 ${e.message()}", index_names_map(self.index_specs))
+    }
+    if e.is_not_found() {
+      return ServiceError.not_found()
+    }
     map_mongo_error(e.message(), index_names_map(self.index_specs))
   }
 
@@ -235,8 +250,7 @@ pub const class MongoService {
 
   pub fn find(ctx: Context): Array(Record) | ServiceError {
     q = ctx.query()
-    typed = q.typed_filters(self.schema)?
-    filter_json = build_filter_json(typed, self.schema)?
+    filter_json = build_query_filter_json(q, self.schema)?
     opts_json = build_find_opts_json(q, self.schema, self.max_limit, self.session_id)?
     // MongoDB interprets limit: 0 as unlimited; short-circuit to [] before querying.
     if lim = effective_limit(q, self.max_limit) {
@@ -252,6 +266,22 @@ pub const class MongoService {
     raw_id = ctx.id ?? return nil
     if !is_valid_oid(raw_id) {
       return nil
+    }
+    // Live Pool fast path: zero-JSON raw BSON Bytes via avant-bson + bson_init_static
+    if self.runner.is_nil() {
+      if p = self.pool {
+        flt_bs = encode_oid_filter_bson(raw_id)?
+        opts_bs = encode_session_opts_bson(self.session_id)
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+        defer coll.close()
+        doc_opt = coll.find_one_bson(flt_bs, opts_bs) else e { return self.map_err(e) }
+        if raw_doc = doc_opt {
+          return decode_record_bson(raw_doc)
+        }
+        return nil
+      }
     }
     opts = if self.session_id > 0 {
       "{\"limit\":1,\"$sessionId\":${self.session_id}}"
@@ -269,6 +299,18 @@ pub const class MongoService {
   pub fn create(ctx: Context): Record | ServiceError {
     validate_update_keys(ctx.data)?
     oid = new_oid()
+    if self.runner.is_nil() {
+      if p = self.pool {
+        doc_bs = encode_record_bson(oid, ctx.data)?
+        opts_bs = encode_session_opts_bson(self.session_id)
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+        defer coll.close()
+        _ = coll.insert_one_bson(doc_bs, opts_bs) else e { return self.map_err(e) }
+        return record_from_data(oid, ctx.data)
+      }
+    }
     doc_json = encode_document(oid, ctx.data)?
     _ = self.exec_insert_one(doc_json, session_opts_json(self.session_id))?
     record_from_data(oid, ctx.data)
@@ -279,6 +321,22 @@ pub const class MongoService {
     validate_update_keys(ctx.data)?
     if !is_valid_oid(raw_id) {
       return ServiceError.not_found()
+    }
+    if self.runner.is_nil() {
+      if p = self.pool {
+        flt_bs = encode_oid_filter_bson(raw_id)?
+        rep_bs = encode_record_bson(raw_id, ctx.data)?
+        opts_bs = encode_session_opts_bson(self.session_id)
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+        defer coll.close()
+        reply_bs = coll.replace_one_bson(flt_bs, rep_bs, opts_bs) else e { return self.map_err(e) }
+        if extract_bson_count(reply_bs, "matchedCount") == 0 {
+          return ServiceError.not_found()
+        }
+        return record_from_data(raw_id, ctx.data)
+      }
     }
     rep_json = encode_document(raw_id, ctx.data)?
     reply = self.exec_replace_one(encode_oid_filter(raw_id), rep_json, session_opts_json(self.session_id))?
@@ -335,6 +393,21 @@ pub const class MongoService {
     if !is_valid_oid(raw_id) {
       return ServiceError.not_found()
     }
+    if self.runner.is_nil() {
+      if p = self.pool {
+        flt_bs = encode_oid_filter_bson(raw_id)?
+        opts_bs = encode_session_opts_bson(self.session_id)
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+        defer coll.close()
+        reply_bs = coll.delete_one_bson(flt_bs, opts_bs) else e { return self.map_err(e) }
+        if extract_bson_count(reply_bs, "deletedCount") == 0 {
+          return ServiceError.not_found()
+        }
+        return
+      }
+    }
     reply = self.exec_delete_one(encode_oid_filter(raw_id), session_opts_json(self.session_id))?
     if extract_reply_count(reply, "deletedCount") == 0 {
       return ServiceError.not_found()
@@ -344,6 +417,36 @@ pub const class MongoService {
   pub fn create_indexes: Void | ServiceError {
     for sp in self.index_specs {
       _ = self.exec_create_index(sp.keys_json, sp.opts_json)?
+    }
+  }
+
+  pub fn patch_where_typed(ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
+    raw_id = ctx.id ?? return ServiceError.bad_request("ID required for patch")
+    if !is_valid_oid(raw_id) {
+      return ServiceError.not_found()
+    }
+    cond_json = build_filter_json(conds, self.schema)?
+    oid_json = encode_oid_filter(raw_id)
+    filter_json = if cond_json == "{}" {
+      oid_json
+    } else {
+      "{\"$and\":[${oid_json},${cond_json}]}"
+    }
+    switch self.apply_patch_filter(filter_json, ctx.data) {
+      case e: ServiceError {
+        if e.status == 404 {
+          if cond_json == "{}" {
+            return e
+          }
+          existing = self.get(ctx) else ge { return ge }
+          if existing.is_nil() {
+            return ServiceError.not_found()
+          }
+          return nil
+        }
+        return e
+      }
+      case rec: Record { return rec }
     }
   }
 
@@ -357,7 +460,10 @@ pub const class MongoService {
       (ctx: Context): Record | ServiceError { svc.update(ctx) },
       (ctx: Context): Record | ServiceError { svc.patch(ctx) },
       (ctx: Context): Void | ServiceError { svc.remove(ctx) },
-      (): Void | ServiceError { svc.create_indexes() }
+      (): Void | ServiceError { svc.create_indexes() },
+      patch_where_fn: (ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
+        svc.patch_where_typed(ctx, conds)
+      }
     )
   }
 }

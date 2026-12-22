@@ -3,10 +3,15 @@ version = 1
 
 [[package]]
 name = "alumna"
-source = "git+https://github.com/avant-lang/backend.git#94d58fba84bee9a8099e90994f7faff649f2c7f9"
-rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9"
+source = "git+https://github.com/avant-lang/backend.git#35f64fc35427e658ce786732ade9782f0079c04f"
+rev = "35f64fc35427e658ce786732ade9782f0079c04f"
 
 [[package]]
 name = "mongo"
-source = "git+https://github.com/avant-lang/mongodb.git#8b1bc76189c7e8fdf5b5aa8239eab282575ea8b9"
-rev = "8b1bc76189c7e8fdf5b5aa8239eab282575ea8b9"
+source = "git+https://github.com/avant-lang/mongodb.git#5b38bcc213a227d0b37e07da3be22b963eeb6c24"
+rev = "5b38bcc213a227d0b37e07da3be22b963eeb6c24"
+
+[[package]]
+name = "bson"
+source = "git+https://github.com/avant-lang/bson.git#d3fcceca841fc5cb1453873e068afe57dfa0f5ea"
+rev = "d3fcceca841fc5cb1453873e068afe57dfa0f5ea"
