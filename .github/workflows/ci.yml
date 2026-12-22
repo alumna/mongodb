@@ -2,51 +2,82 @@ name: CI
 
 on:
   push:
-    branches: [master, feat/*]
+    branches: [master]
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install libmongoc2 + libbson2 + OpenSSL + Docker MongoDB 8
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config cmake libssl-dev libsasl2-dev zlib1g-dev libzstd-dev libsnappy-dev curl
-          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.0.1/mongo-c-driver-2.0.1.tar.gz -o /tmp/mongoc.tar.gz
-          tar -xzf /tmp/mongoc.tar.gz -C /tmp
-          cmake -S /tmp/mongo-c-driver-2.0.1 -B /tmp/mongoc-build \
+
+      - name: Cache mongo-c-driver 2.2.2
+        id: cache-mongoc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/mongoc2
+          key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build mongo-c-driver 2.2.2 (if not cached)
+        if: steps.cache-mongoc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
+            | tar -xz -C /tmp
+          cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongoc-build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
             -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF \
             -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_MONGOC=ON -DENABLE_BSON=ON
-          cmake --build /tmp/mongoc-build --parallel "$(nproc)"
+          cmake --build /tmp/mongoc-build -j"$(nproc)"
           sudo cmake --install /tmp/mongoc-build
-          sudo ldconfig
+          rm -rf /tmp/mongo-c-driver-2.2.2 /tmp/mongoc-build
+
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        run: |
+          echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Install Avant
         run: |
-          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
           mkdir -p "$HOME/.avant"
-          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.avant" --strip-components=1
           echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Fetch dependencies
         run: avant fetch
 
       - name: Format check
-        run: avant format --check alumna_mongo.av alumna_mongo tests bench
+        run: avant format --check alumna_mongo.av alumna_mongo/ tests/ bench/
 
       - name: Offline unit tests with coverage
         run: avant test --coverage tests/unit/
 
       - name: Start MongoDB 8 replica set
         run: |
-          docker run -d --rm --name alumna-mongo-ci -p 127.0.0.1:27098:27098 \
+          set -euo pipefail
+          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
+          docker run -d --rm --name alumna-mongo-ci \
+            -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+            -p 127.0.0.1:27098:27098 \
             public.ecr.aws/docker/library/mongo:8.0 --replSet rs0 --port 27098 --bind_ip_all
           ready=0
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1; then
               ready=1
               break
@@ -56,7 +87,7 @@ jobs:
           test "$ready" -eq 1
           docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27098"}]})'
           primary=0
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true; then
               primary=1
               break
