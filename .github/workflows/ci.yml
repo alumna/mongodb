@@ -30,7 +30,7 @@ jobs:
           curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
           mkdir -p "$HOME/.avant"
           tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
-          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Fetch dependencies
         run: avant fetch
