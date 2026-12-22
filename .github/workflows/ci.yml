@@ -66,7 +66,9 @@ jobs:
         run: avant format --check alumna_mongo.av alumna_mongo/ tests/ bench/
 
       - name: Offline unit tests with coverage
-        run: avant test --coverage tests/unit/
+        run: |
+          avant test --coverage tests/unit/
+          cp coverage/lcov.info coverage/unit.lcov
 
       - name: Start MongoDB 8 replica set
         run: |
@@ -96,11 +98,35 @@ jobs:
           done
           test "$primary" -eq 1
 
-      - name: Live MongoDB 8 API tests
+      - name: Live MongoDB 8 API tests with coverage
         env:
           ALUMNA_MONGO_URI: mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true
-        run: avant test tests/api/
+        run: |
+          avant test --coverage tests/api/
+          cp coverage/lcov.info coverage/api.lcov
 
       - name: Stop MongoDB 8 container
         if: always()
         run: docker stop alumna-mongo-ci || true
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/unit.lcov
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload API coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/api.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/api.lcov
+          flags: api
+          fail_ci_if_error: false
+          disable_search: true
