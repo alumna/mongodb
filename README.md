@@ -2,7 +2,7 @@
 
 MongoDB adapter for [Alumna Backend](https://github.com/avant-lang/backend) in [Avant](https://github.com/avant-lang/avant), backed by [`avant-lang/mongodb`](https://github.com/avant-lang/mongodb) (`libmongoc2` + `libbson2`).
 
-Provides a thread-safe `alumna.Service` implementation with full query operator translation, schema index management, conditional atomic updates (`patch_where`), multi-document ACID transactions, GridFS binary storage (`Bytes`), and Change Streams — all with single-buffer Extended JSON encoding and zero mutable shared state.
+Provides a thread-safe `alumna.Service` implementation with full query operator translation, schema index management, conditional atomic updates (`patch_where`), multi-document ACID transactions, GridFS binary storage (`Bytes`), and Change Streams — powered by direct pure-Avant BSON encoding/decoding via [`avant-bson`](https://github.com/avant-lang/bson) with zero mutable shared state.
 
 ## Index
 
