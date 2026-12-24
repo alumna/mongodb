@@ -1,6 +1,6 @@
 # alumna-mongo
 
-MongoDB adapter for [Alumna Backend](https://github.com/avant-lang/backend) in [Avant](https://github.com/avant-lang/avant), backed by [`avant-lang/mongodb`](https://github.com/avant-lang/mongodb) (`libmongoc2` + `libbson2`).
+MongoDB adapter for [Alumna Backend](https://github.com/alumna/backend) in [Avant](https://github.com/avant-lang/avant), backed by [`avant-lang/mongodb`](https://github.com/avant-lang/mongodb) (`libmongoc2` + `libbson2`).
 
 Provides a thread-safe `alumna.Service` implementation with full query operator translation, schema index management, conditional atomic updates (`patch_where`), multi-document ACID transactions, GridFS binary storage (`Bytes`), and Change Streams — powered by direct pure-Avant BSON encoding/decoding via [`avant-bson`](https://github.com/avant-lang/bson) with zero mutable shared state.
 
@@ -50,7 +50,7 @@ Add `alumna_mongo` (and `alumna`) to `avant.toml`, linking `mongo` from source s
 
 ```toml
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git" }
+alumna = { git = "https://github.com/alumna/backend.git" }
 alumna_mongo = { git = "https://github.com/alumna/mongodb.git" }
 
 [link]

@@ -3,7 +3,7 @@ name = "alumna_mongo"
 version = "2.0.0"
 
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "a0ebf41f58d148cbe0376096cb4cbaa590491d0c" }
+alumna = { git = "https://github.com/alumna/backend.git", rev = "49833ed1801e69cb98bd9b991a0d628002758e1d" }
 mongo = { git = "https://github.com/avant-lang/mongodb.git", rev = "b55309f1d20e4c29d9aa6660672bd3d6d9383527" }
 bson = { git = "https://github.com/avant-lang/bson.git", rev = "ca0eea01f828e6fef64aaf4683f37b1b57bd0c7e" }
 
