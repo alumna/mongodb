@@ -13,5 +13,5 @@ rev = "b55309f1d20e4c29d9aa6660672bd3d6d9383527"
 
 [[package]]
 name = "bson"
-source = "git+https://github.com/avant-lang/bson.git#ca0eea01f828e6fef64aaf4683f37b1b57bd0c7e"
-rev = "ca0eea01f828e6fef64aaf4683f37b1b57bd0c7e"
+source = "git+https://github.com/avant-lang/bson.git#493d11882a547763f1c9613afd1de1d503572f73"
+rev = "493d11882a547763f1c9613afd1de1d503572f73"
