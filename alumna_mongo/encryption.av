@@ -1,0 +1,385 @@
+// Opt-in FLE1 client-side field level encryption (local KMS) for Alumna Mongo,
+// backed by `avant-lang/mongodb` `ClientEncryption` (`libmongocrypt`, no crypt_shared required).
+
+import alumna.error { ServiceError, StoreError }
+import alumna.json_codec { decode_record }
+import alumna.query { Op, TypedCondition }
+import alumna.types { AnyData, Record }
+import alumna_mongo.codec { decode_extjson_any, sanitize_error, write_extjson_any }
+import alumna_mongo.query { is_safe_field_path }
+import mongo
+import std.base64
+
+pub const local_key_bytes = 96
+pub const algorithm_deterministic = "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+pub const algorithm_random = "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
+
+pub struct EncryptedField {
+  pub name: String
+  pub algorithm: String
+}
+
+pub fn normalize_algorithm(name: String): String | StoreError {
+  if name == "deterministic" || name == algorithm_deterministic {
+    return algorithm_deterministic
+  }
+  if name == "random" || name == algorithm_random {
+    return algorithm_random
+  }
+  StoreError { msg: "Unknown encryption algorithm: ${name}. Use deterministic or random." }
+}
+
+pub fn local_kms_json(master_key: Bytes): String | StoreError {
+  if master_key.size != local_key_bytes {
+    return StoreError { msg: "local_master_key must be ${local_key_bytes} bytes" }
+  }
+  "{\"local\":{\"key\":{\"$binary\":{\"base64\":\"${master_key.to_base64()}\",\"subType\":\"00\"}}}}"
+}
+
+pub fn is_valid_key_id_b64(s: String): Bool {
+  bs = s.bytes
+  if bs.size == 0 {
+    return false
+  }
+  for i in 0..bs.size {
+    b = bs[i]
+    ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47 || b == 61
+    if !ok {
+      return false
+    }
+  }
+  decoded = bs.from_base64() else _ { return false }
+  decoded.size == 16
+}
+
+fn split_namespace(ns: String): Array(String) | StoreError {
+  dot = -1
+  bs = ns.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    if b == 0 || b <= 32 {
+      return StoreError { msg: "key_vault_namespace contains invalid characters" }
+    }
+    if b == 46 && dot < 0 {
+      dot = i
+    }
+  }
+  if dot <= 0 || dot >= bs.size - 1 {
+    return StoreError { msg: "key_vault_namespace must be database.collection" }
+  }
+  [ns[0..dot], ns[(dot + 1)..bs.size]]
+}
+
+pub const class MongoEncryption {
+  pub key_vault_db: String
+  pub key_vault_coll: String
+  kms_providers_json: String
+  pub fields: Array(EncryptedField)
+  pub key_id_b64: String
+
+  fn initialize(
+    self.key_vault_db,
+    self.key_vault_coll,
+    self.kms_providers_json,
+    self.fields,
+    self.key_id_b64
+  ) {
+  }
+
+  pub fn self.create(
+    key_vault_namespace: String,
+    local_master_key: Bytes,
+    fields: Hash(String, String),
+    key_id_b64: String = ""
+  ): MongoEncryption | StoreError {
+    kms = local_kms_json(local_master_key)?
+    parts = split_namespace(key_vault_namespace)?
+    if key_id_b64.size > 0 && !is_valid_key_id_b64(key_id_b64) {
+      return StoreError { msg: "key_id_b64 must be a base64-encoded 16-byte UUID" }
+    }
+    if fields.size == 0 {
+      return StoreError { msg: "Encryption requires at least one field" }
+    }
+    list: Array(EncryptedField) = []
+    for name, raw_algo in fields {
+      if name == "id" || name == "_id" || !is_safe_field_path(name, false) {
+        return StoreError { msg: "Invalid encrypted field name: ${name}" }
+      }
+      algo = normalize_algorithm(raw_algo)?
+      list.push(EncryptedField { name: name, algorithm: algo })
+    }
+    MongoEncryption.new(parts[0], parts[1], kms, list, key_id_b64)
+  }
+
+  pub fn open(client: mongo.Client): mongo.ClientEncryption | ServiceError {
+    ce = client.client_encryption(self.key_vault_db, self.key_vault_coll, self.kms_providers_json) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    ce
+  }
+
+  pub fn field_algorithm(name: String): String? {
+    for f in self.fields {
+      if f.name == name {
+        return f.algorithm
+      }
+    }
+    nil
+  }
+
+  pub fn is_encrypted_subpath(name: String): Bool {
+    for f in self.fields {
+      if name.starts_with("${f.name}.") {
+        return true
+      }
+    }
+    false
+  }
+}
+
+fn extract_binary_b64(obj: Record): String? {
+  if bin_v = obj.get("$binary") {
+    switch bin_v {
+      case bh: Hash(String, AnyData) {
+        if b64_v = bh.get("base64") {
+          switch b64_v {
+            case s: String {
+              if is_valid_key_id_b64(s) {
+                return s
+              }
+            }
+            else { }
+          }
+        }
+      }
+      else { }
+    }
+  }
+  nil
+}
+
+pub fn extract_key_id_b64(reply_json: String): String? {
+  obj = decode_record(reply_json) else _ { return nil }
+  if direct = extract_binary_b64(obj) {
+    return direct
+  }
+  if v_val = obj.get("v") {
+    switch v_val {
+      case vh: Hash(String, AnyData) {
+        if s = extract_binary_b64(vh) {
+          return s
+        }
+      }
+      else { }
+    }
+  }
+  if docs_v = obj.get("documents") {
+    switch docs_v {
+      case arr: Array(AnyData) {
+        for item in arr {
+          switch item {
+            case dh: Hash(String, AnyData) {
+              if id_v = dh.get("_id") {
+                switch id_v {
+                  case ih: Hash(String, AnyData) {
+                    if s = extract_binary_b64(ih) {
+                      return s
+                    }
+                  }
+                  else { }
+                }
+              }
+            }
+            else { }
+          }
+        }
+      }
+      else { }
+    }
+  }
+  nil
+}
+
+pub fn open_client_encryption(client: mongo.Client, enc: MongoEncryption): mongo.ClientEncryption | ServiceError {
+  enc.open(client)
+}
+
+pub fn resolve_data_key_id(pool: mongo.Pool, enc: MongoEncryption): String | ServiceError {
+  if enc.key_id_b64.size > 0 {
+    return enc.key_id_b64
+  }
+  client = pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+  defer client.close()
+  ce = open_client_encryption(client, enc)?
+  defer ce.close()
+  existing_json = ce.get_keys() else e {
+    return ServiceError.internal(sanitize_error(e.message()))
+  }
+  if existing_id = extract_key_id_b64(existing_json) {
+    return existing_id
+  }
+  created_json = ce.create_data_key("local") else e {
+    return ServiceError.internal(sanitize_error(e.message()))
+  }
+  kid = extract_key_id_b64(created_json) ?? return ServiceError.internal("failed to parse created data key id")
+  kid
+}
+
+pub fn parse_encrypted_envelope(ct_json: String): Record | ServiceError {
+  ct_obj = decode_record(ct_json) else _ {
+    return ServiceError.internal("failed to decode encrypted ciphertext envelope")
+  }
+  v_val = ct_obj.get("v") ?? return ServiceError.internal("encrypted ciphertext envelope missing value")
+  switch v_val {
+    case h: Hash(String, AnyData) { h }
+    else { ServiceError.internal("unexpected encrypted ciphertext value type") }
+  }
+}
+
+pub fn parse_decrypted_envelope(pt_json: String): AnyData | ServiceError {
+  pt_obj = decode_record(pt_json) else _ {
+    return ServiceError.internal("failed to decode decrypted plaintext envelope")
+  }
+  if pv = pt_obj.get("v") {
+    return decode_extjson_any(pv)
+  }
+  nil
+}
+
+fn encrypt_any_val(ce: mongo.ClientEncryption, key_id_b64: String, algo: String, val: AnyData): Record | ServiceError {
+  if !is_valid_key_id_b64(key_id_b64) {
+    return ServiceError.bad_request("invalid key_id_b64")
+  }
+  vbuf = Buf.new(64)
+  vbuf.push_str("{\"v\":")
+  write_extjson_any(vbuf, val)?
+  vbuf.push_byte(125) // '}'
+  opts = "{\"keyId\":{\"$binary\":{\"base64\":\"${key_id_b64}\",\"subType\":\"04\"}},\"algorithm\":\"${algo}\"}"
+  ct_json = ce.encrypt(vbuf.to_s(), opts) else e {
+    return ServiceError.internal(sanitize_error(e.message()))
+  }
+  parse_encrypted_envelope(ct_json)
+}
+
+pub fn encrypt_record(
+  ce: mongo.ClientEncryption,
+  enc: MongoEncryption,
+  key_id_b64: String,
+  data: Record
+): Record | ServiceError {
+  out: Record = Hash(String, AnyData).new()
+  for k, v in data {
+    if enc.is_encrypted_subpath(k) {
+      return ServiceError.bad_request("Cannot access dotted subpath of encrypted field: ${k}")
+    }
+    if algo = enc.field_algorithm(k) {
+      switch v {
+        case nil {
+          out[k] = nil
+        }
+        else {
+          out[k] = encrypt_any_val(ce, key_id_b64, algo, v)?
+        }
+      }
+    } else {
+      out[k] = v
+    }
+  }
+  out
+}
+
+pub fn encrypt_match_record(
+  ce: mongo.ClientEncryption,
+  enc: MongoEncryption,
+  key_id_b64: String,
+  equals: Record
+): Record | ServiceError {
+  out: Record = Hash(String, AnyData).new()
+  for k, v in equals {
+    if enc.is_encrypted_subpath(k) {
+      return ServiceError.bad_request("Cannot access dotted subpath of encrypted field: ${k}")
+    }
+    if algo = enc.field_algorithm(k) {
+      if algo != algorithm_deterministic {
+        return ServiceError.bad_request("Cannot query randomly encrypted field: ${k}")
+      }
+      switch v {
+        case nil {
+          out[k] = nil
+        }
+        else {
+          out[k] = encrypt_any_val(ce, key_id_b64, algo, v)?
+        }
+      }
+    } else {
+      out[k] = v
+    }
+  }
+  out
+}
+
+pub fn encrypt_typed_filters(
+  ce: mongo.ClientEncryption,
+  enc: MongoEncryption,
+  key_id_b64: String,
+  typed: Hash(String, Array(TypedCondition))
+): Hash(String, Array(TypedCondition)) | ServiceError {
+  out = Hash(String, Array(TypedCondition)).new()
+  for field, conds in typed {
+    if enc.is_encrypted_subpath(field) {
+      return ServiceError.bad_request("Cannot access dotted subpath of encrypted field: ${field}")
+    }
+    if algo = enc.field_algorithm(field) {
+      if algo != algorithm_deterministic {
+        return ServiceError.bad_request("Cannot query randomly encrypted field: ${field}")
+      }
+      new_conds: Array(TypedCondition) = []
+      for c in conds {
+        if c.op == Op.eq || c.op == Op.ne {
+          switch c.val {
+            case nil {
+              new_conds.push(c)
+            }
+            else {
+              ct = encrypt_any_val(ce, key_id_b64, algo, c.val)?
+              new_conds.push(TypedCondition { op: c.op, val: ct })
+            }
+          }
+        } else {
+          return ServiceError.bad_request("Encrypted field '${field}' only supports equality filters")
+        }
+      }
+      out[field] = new_conds
+    } else {
+      out[field] = conds
+    }
+  }
+  out
+}
+
+pub fn decrypt_record(
+  ce: mongo.ClientEncryption,
+  enc: MongoEncryption,
+  rec: Record
+): Record | ServiceError {
+  out: Record = Hash(String, AnyData).new()
+  for k, v in rec {
+    if _ = enc.field_algorithm(k) {
+      switch v {
+        case bs: Bytes {
+          ct_json = "{\"v\":{\"$binary\":{\"base64\":\"${bs.to_base64()}\",\"subType\":\"06\"}}}"
+          pt_json = ce.decrypt(ct_json) else e {
+            return ServiceError.internal(sanitize_error(e.message()))
+          }
+          out[k] = parse_decrypted_envelope(pt_json)?
+        }
+        else {
+          out[k] = v
+        }
+      }
+    } else {
+      out[k] = v
+    }
+  }
+  out
+}

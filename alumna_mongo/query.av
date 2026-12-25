@@ -1,0 +1,717 @@
+// Pure Alumna Query -> MongoDB filter & find-options JSON translator,
+// schema index planner, and update/patch key validators for Alumna Mongo.
+
+import alumna.error { ServiceError }
+import alumna.query { Op, Query, TypedCondition }
+import alumna.schema { FieldType, Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo.codec { is_valid_oid, write_extjson_any, write_json_str }
+
+pub const class IndexSpec {
+  pub name: String
+  pub keys_json: String
+  pub opts_json: String
+  pub details_key: String
+
+  pub fn initialize(self.name, self.keys_json, self.opts_json, self.details_key) {
+  }
+}
+
+pub class IndexPlan {
+  pub specs: Array(IndexSpec)
+  pub names: Hash(String, String)
+
+  pub fn initialize(self.specs, self.names) {
+  }
+}
+
+// Validates a MongoDB field path: rejects empty strings, `$`-prefixed segments
+// (operator/positional injection), and malformed dots (leading, trailing, or `..`).
+pub fn is_safe_field_path(path: String, allow_dots: Bool): Bool {
+  bs = path.bytes
+  if bs.size == 0 {
+    return false
+  }
+  if bs[0] == 46 || bs[bs.size - 1] == 46 {
+    return false
+  }
+  seg_start = 0
+  i = 0
+  while i <= bs.size {
+    if i < bs.size && bs[i] == 0 {
+      return false
+    }
+    if i == bs.size || bs[i] == 46 {
+      if i == seg_start {
+        return false
+      }
+      if !allow_dots && i < bs.size {
+        return false
+      }
+      if bs[seg_start] == 36 {
+        return false
+      }
+      seg_start = i + 1
+    }
+    i += 1
+  }
+  true
+}
+
+fn known_field(schema: Schema?, field: String): Bool {
+  if field == "id" || field == "_id" {
+    return true
+  }
+  if !is_safe_field_path(field, true) {
+    return false
+  }
+  if sc = schema {
+    if _ = sc.find_field(field) {
+      return true
+    }
+    return false
+  }
+  true
+}
+
+fn write_operand(buf: Buf, v: AnyData, is_id: Bool): Void | ServiceError {
+  if is_id {
+    switch v {
+      case s: String {
+        if is_valid_oid(s) {
+          buf.push_str("{\"$oid\":\"${s}\"}")
+          return
+        }
+      }
+      case arr: Array(AnyData) {
+        buf.push_byte(91) // '['
+        for i, item in arr {
+          if i > 0 {
+            buf.push_byte(44) // ','
+          }
+          switch item {
+            case s: String {
+              if is_valid_oid(s) {
+                buf.push_str("{\"$oid\":\"${s}\"}")
+              } else {
+                write_json_str(buf, s)?
+              }
+            }
+            else {
+              write_extjson_any(buf, item)?
+            }
+          }
+        }
+        buf.push_byte(93) // ']'
+        return
+      }
+      else { }
+    }
+  }
+  write_extjson_any(buf, v)
+}
+
+fn mongo_op_name(c: TypedCondition): String {
+  if c.op == Op.contains_op {
+    switch c.val {
+      case String { return "$regex" }
+      else { return "$eq" }
+    }
+  }
+  c.op.to_s()
+}
+
+fn has_duplicate_op(conds: Array(TypedCondition)): Bool {
+  if conds.size <= 1 {
+    return false
+  }
+  for i in 0..conds.size {
+    op_i = mongo_op_name(conds[i])
+    for j in (i + 1)..conds.size {
+      if op_i == mongo_op_name(conds[j]) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn has_nul_byte(s: String): Bool {
+  for b in s.bytes {
+    if b == 0 {
+      return true
+    }
+  }
+  false
+}
+
+fn escape_regex_literal(s: String): String {
+  buf = Buf.new(s.size + 8)
+  for b in s.bytes {
+    if b == 46 || b == 94 || b == 36 || b == 42 || b == 43 || b == 63 || b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 || b == 92 || b == 124 {
+      buf.push_byte(92)
+    }
+    buf.push_byte(b)
+  }
+  buf.to_s()
+}
+
+const max_regex_len = 1024
+const regex_max_time_ms = 5000
+
+fn is_hash_any(v: AnyData): Bool {
+  switch v {
+    case Hash(String, AnyData) { true }
+    else { false }
+  }
+}
+
+fn has_regex_query(q: Query): Bool {
+  for _f, conds in q.filters {
+    _ = _f
+    for c in conds {
+      if c.op == Op.regex_op || c.op == Op.contains_op {
+        return true
+      }
+    }
+  }
+  for grp in q.or_groups {
+    for _f, conds in grp {
+      _ = _f
+      for c in conds {
+        if c.op == Op.regex_op || c.op == Op.contains_op {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn write_condition_pair(buf: Buf, c: TypedCondition, is_id: Bool): Void | ServiceError {
+  if c.op == Op.contains_op {
+    switch c.val {
+      case s: String {
+        if has_nul_byte(s) {
+          return ServiceError.bad_request("$contains pattern cannot contain NUL byte")
+        }
+        buf.push_str("\"$regex\":")
+        write_json_str(buf, escape_regex_literal(s))?
+        return
+      }
+      else {
+        buf.push_str("\"$eq\":")
+        write_operand(buf, c.val, is_id)?
+        return
+      }
+    }
+  }
+  if c.op == Op.regex_op {
+    switch c.val {
+      case s: String {
+        if s.size > max_regex_len {
+          return ServiceError.bad_request("$regex pattern exceeds maximum length")
+        }
+        if has_nul_byte(s) {
+          return ServiceError.bad_request("$regex pattern cannot contain NUL byte")
+        }
+      }
+      else { }
+    }
+  }
+  write_json_str(buf, c.op.to_s())?
+  buf.push_byte(58) // ':'
+  write_operand(buf, c.val, is_id)
+}
+
+pub fn build_filter_json(
+  typed: Hash(String, Array(TypedCondition)),
+  schema: Schema?
+): String | ServiceError {
+  if typed.size == 0 {
+    return "{}"
+  }
+  any_dup = false
+  for field, conds in typed {
+    if !known_field(schema, field) {
+      return ServiceError.bad_request("Unknown query field: ${field}")
+    }
+    if has_duplicate_op(conds) {
+      any_dup = true
+    }
+  }
+  buf = Buf.new(128)
+  if any_dup {
+    buf.push_str("{\"$and\":[")
+    first_clause = true
+    for field, conds in typed {
+      is_id = field == "id" || field == "_id"
+      mongo_field = if is_id { "_id" } else { field }
+      for c in conds {
+        if !first_clause {
+          buf.push_byte(44) // ','
+        }
+        first_clause = false
+        buf.push_byte(123) // '{'
+        write_json_str(buf, mongo_field)?
+        buf.push_str(":{")
+        write_condition_pair(buf, c, is_id)?
+        buf.push_str("}}")
+      }
+    }
+    buf.push_str("]}")
+    return buf.to_s()
+  }
+  buf.push_byte(123) // '{'
+  first_field = true
+  for field, conds in typed {
+    if conds.size == 0 {
+      continue
+    }
+    if !first_field {
+      buf.push_byte(44) // ','
+    }
+    first_field = false
+    is_id = field == "id" || field == "_id"
+    mongo_field = if is_id { "_id" } else { field }
+    write_json_str(buf, mongo_field)?
+    buf.push_byte(58) // ':'
+    if conds.size == 1 && conds[0].op == Op.eq && !is_hash_any(conds[0].val) {
+      write_operand(buf, conds[0].val, is_id)?
+    } else {
+      buf.push_byte(123) // '{'
+      for i, c in conds {
+        if i > 0 {
+          buf.push_byte(44) // ','
+        }
+        write_condition_pair(buf, c, is_id)?
+      }
+      buf.push_byte(125) // '}'
+    }
+  }
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+pub fn build_query_parts_filter_json(
+  typed: Hash(String, Array(TypedCondition)),
+  or_groups: Array(Hash(String, Array(TypedCondition))),
+  schema: Schema?
+): String | ServiceError {
+  base_json = build_filter_json(typed, schema)?
+  if or_groups.size == 0 {
+    return base_json
+  }
+  or_buf = Buf.new(128)
+  or_buf.push_str("{\"$or\":[")
+  for i, grp in or_groups {
+    if i > 0 {
+      or_buf.push_byte(44)
+    }
+    g_json = build_filter_json(grp, schema)?
+    or_buf.push_str(g_json)
+  }
+  or_buf.push_str("]}")
+  or_json = or_buf.to_s()
+  if typed.size == 0 {
+    return or_json
+  }
+  "{\"$and\":[${base_json},${or_json}]}"
+}
+
+pub fn build_query_filter_json(q: Query, schema: Schema?): String | ServiceError {
+  typed = q.typed_filters(schema)?
+  or_groups = q.typed_or_groups(schema)?
+  build_query_parts_filter_json(typed, or_groups, schema)
+}
+
+pub fn effective_limit(q: Query, max_limit: Int?): Int? {
+  lim = q.limit
+  if ml = max_limit {
+    if ml < 0 {
+      return lim
+    }
+    if cur = lim {
+      return if cur > ml { ml } else { cur }
+    }
+    return ml
+  }
+  lim
+}
+
+pub fn build_find_opts_json(
+  q: Query,
+  schema: Schema?,
+  max_limit: Int? = nil,
+  session_id: Int = 0
+): String | ServiceError {
+  // Validate sort fields up front
+  for sk in q.sort {
+    if !known_field(schema, sk.field) {
+      return ServiceError.bad_request("Unknown sort field: ${sk.field}")
+    }
+  }
+
+  // Validate $select (supports inclusion or -field exclusion, not mixed)
+  has_inc = false
+  has_exc = false
+  for raw_f in q.select {
+    if raw_f.starts_with("-") {
+      fname = raw_f[1..raw_f.size]
+      if fname.size == 0 || !known_field(schema, fname) {
+        return ServiceError.bad_request("Invalid select field: ${raw_f}")
+      }
+      has_exc = true
+    } else {
+      if !known_field(schema, raw_f) {
+        return ServiceError.bad_request("Invalid select field: ${raw_f}")
+      }
+      has_inc = true
+    }
+  }
+  if has_inc && has_exc {
+    return ServiceError.bad_request("Cannot mix inclusion and exclusion in $select")
+  }
+
+  buf = Buf.new(128)
+  buf.push_byte(123) // '{'
+  first = true
+
+  if q.sort.size > 0 {
+    buf.push_str("\"sort\":{")
+    for i, sk in q.sort {
+      if i > 0 {
+        buf.push_byte(44) // ','
+      }
+      mf = if sk.field == "id" { "_id" } else { sk.field }
+      write_json_str(buf, mf)?
+      buf.push_byte(58) // ':'
+      buf.push_str(if sk.dir < 0 { "-1" } else { "1" })
+    }
+    buf.push_byte(125) // '}'
+    first = false
+  }
+
+  if q.select.size > 0 {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"projection\":{")
+    pfirst = true
+    if has_inc {
+      buf.push_str("\"_id\":1")
+      pfirst = false
+      for f in q.select {
+        if f == "id" || f == "_id" {
+          continue
+        }
+        buf.push_byte(44) // ','
+        write_json_str(buf, f)?
+        buf.push_str(":1")
+      }
+    } else {
+      for raw_f in q.select {
+        fname = raw_f[1..raw_f.size]
+        if fname == "id" || fname == "_id" {
+          continue
+        }
+        if !pfirst {
+          buf.push_byte(44) // ','
+        }
+        pfirst = false
+        write_json_str(buf, fname)?
+        buf.push_str(":0")
+      }
+    }
+    buf.push_byte(125) // '}'
+    first = false
+  }
+
+  if sk = q.skip {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"skip\":${sk}")
+    first = false
+  }
+
+  if lim = effective_limit(q, max_limit) {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"limit\":${lim}")
+    first = false
+  }
+
+  if session_id > 0 {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"$sessionId\":${session_id}")
+    first = false
+  }
+
+  if has_regex_query(q) {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"maxTimeMS\":${regex_max_time_ms}")
+  }
+
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+fn append_safe_ident(buf: Buf, s: String) {
+  bs = s.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    buf.push_byte(if ok { b } else { 95 })
+  }
+}
+
+fn partial_bson_type(kind: FieldType): String? {
+  switch kind {
+    case str { "string" }
+    case int { "long" }
+    case bool { "bool" }
+    case time { "date" }
+    case bytes { "binData" }
+    else { nil }
+  }
+}
+
+fn add_index_spec(
+  specs: Array(IndexSpec),
+  names: Hash(String, String),
+  seen: Hash(String, Bool),
+  used_names: Hash(String, Bool),
+  coll: String,
+  schema: Schema,
+  fields: Array(String),
+  unique: Bool,
+  partial: Bool,
+  details_key: String
+): Void | ServiceError {
+  sig = fields.join("\u{0}")
+  if _ = seen.get(sig) {
+    return
+  }
+  seen[sig] = true
+
+  nbuf = Buf.new(48)
+  nbuf.push_str(if unique { "uniq_" } else { "idx_" })
+  append_safe_ident(nbuf, coll)
+  for f in fields {
+    nbuf.push_byte(95) // '_'
+    append_safe_ident(nbuf, f)
+  }
+  base_name = nbuf.to_s()
+  name = base_name
+  suffix = 2
+  while !used_names.get(name).is_nil() {
+    name = "${base_name}_${suffix}"
+    suffix += 1
+  }
+  used_names[name] = true
+
+  kbuf = Buf.new(48)
+  kbuf.push_byte(123) // '{'
+  for i, f in fields {
+    if i > 0 {
+      kbuf.push_byte(44) // ','
+    }
+    write_json_str(kbuf, f)?
+    kbuf.push_str(":1")
+  }
+  kbuf.push_byte(125) // '}'
+
+  obuf = Buf.new(96)
+  obuf.push_str("{\"name\":")
+  write_json_str(obuf, name)?
+  obuf.push_str(",\"unique\":")
+  obuf.push_str(if unique { "true" } else { "false" })
+  if partial {
+    obuf.push_str(",\"partialFilterExpression\":{")
+    for i, f in fields {
+      fd = schema.find_field(f) ?? return ServiceError.bad_request("partial index field '${f}' not on schema")
+      bt = partial_bson_type(fd.kind) ?? return ServiceError.bad_request("partial index '${f}' does not support field type ${fd.kind.label()}")
+      if i > 0 {
+        obuf.push_byte(44) // ','
+      }
+      write_json_str(obuf, f)?
+      obuf.push_str(":{\"$type\":\"${bt}\"}")
+    }
+    obuf.push_byte(125) // '}'
+  }
+  obuf.push_byte(125) // '}'
+
+  specs.push(IndexSpec.new(name, kbuf.to_s(), obuf.to_s(), details_key))
+  names[name] = details_key
+}
+
+pub fn prepare_indexes(collection: String, schema: Schema?): IndexPlan | ServiceError {
+  specs: Array(IndexSpec) = []
+  names = Hash(String, String).new()
+  sc = schema ?? return IndexPlan.new(specs, names)
+  seen = Hash(String, Bool).new()
+  used_names = Hash(String, Bool).new()
+
+  for uf in sc.unique_fields {
+    if uf == "id" || uf == "_id" {
+      continue
+    }
+    is_partial = false
+    if fd = sc.find_field(uf) {
+      is_partial = fd.partial
+    }
+    add_index_spec(specs, names, seen, used_names, collection, sc, [uf], true, is_partial, uf)?
+  }
+
+  for idx in sc.indexes {
+    if !idx.unique {
+      continue
+    }
+    all_id = true
+    for f in idx.fields {
+      if f != "id" && f != "_id" {
+        all_id = false
+        break
+      }
+    }
+    if all_id {
+      continue
+    }
+    dkey = if idx.fields.size == 1 { idx.fields[0] } else { idx.fields.join("_") }
+    add_index_spec(specs, names, seen, used_names, collection, sc, idx.fields, true, idx.partial, dkey)?
+  }
+
+  for inf in sc.indexed_fields {
+    if inf == "id" || inf == "_id" {
+      continue
+    }
+    add_index_spec(specs, names, seen, used_names, collection, sc, [inf], false, false, inf)?
+  }
+
+  for idx in sc.indexes {
+    if idx.unique {
+      continue
+    }
+    all_id = true
+    for f in idx.fields {
+      if f != "id" && f != "_id" {
+        all_id = false
+        break
+      }
+    }
+    if all_id {
+      continue
+    }
+    dkey = if idx.fields.size == 1 { idx.fields[0] } else { idx.fields.join("_") }
+    add_index_spec(specs, names, seen, used_names, collection, sc, idx.fields, false, idx.partial, dkey)?
+  }
+
+  IndexPlan.new(specs, names)
+}
+
+pub fn validate_update_keys(data: Record): Void | ServiceError {
+  for k, _v in data {
+    _ = _v
+    if k == "id" || k == "_id" {
+      continue
+    }
+    if !is_safe_field_path(k, false) {
+      return ServiceError.bad_request("Invalid field name: ${k}")
+    }
+  }
+}
+
+fn check_unset_field(k: String, schema: Schema?): Void | ServiceError {
+  if k == "id" || k == "_id" {
+    return ServiceError.bad_request("Cannot unset id")
+  }
+  if !is_safe_field_path(k, true) {
+    return ServiceError.bad_request("Invalid unset field: ${k}")
+  }
+  if sc = schema {
+    fd = sc.find_field(k) ?? return ServiceError.bad_request("Unknown unset field: ${k}")
+    if fd.blocks_unset() {
+      return ServiceError.unprocessable("Cannot unset required field: ${k}")
+    }
+  }
+}
+
+pub fn extract_unset_paths(data: Record, schema: Schema?): Array(String) | ServiceError {
+  out: Array(String) = []
+  raw = data.get("$unset") ?? return out
+  switch raw {
+    case k: String {
+      check_unset_field(k, schema)?
+      out.push(k)
+    }
+    case h: Hash(String, AnyData) {
+      for k, _v in h {
+        _ = _v
+        check_unset_field(k, schema)?
+        out.push(k)
+      }
+    }
+    case arr: Array(AnyData) {
+      for item in arr {
+        switch item {
+          case k: String {
+            check_unset_field(k, schema)?
+            out.push(k)
+          }
+          else {
+            return ServiceError.bad_request("$unset array elements must be field names")
+          }
+        }
+      }
+    }
+    else {
+      return ServiceError.bad_request("$unset must be a field name, object, or array of field names")
+    }
+  }
+  out
+}
+
+pub fn validate_patch_keys(data: Record, schema: Schema?): Record | ServiceError {
+  set_fields: Record = Hash(String, AnyData).new()
+  for k, v in data {
+    if k == "id" || k == "_id" || k == "$unset" {
+      continue
+    }
+    if !is_safe_field_path(k, true) {
+      return ServiceError.bad_request("Invalid patch field: ${k}")
+    }
+    if k.contains(".") {
+      if sc = schema {
+        if _ = sc.find_field(k) { } else {
+          return ServiceError.bad_request("Unknown nested path: ${k}")
+        }
+      }
+    }
+    set_fields[k] = v
+  }
+  set_fields
+}
+
+pub fn validate_match_keys(equals: Record, schema: Schema?): Void | ServiceError {
+  if equals.size == 0 {
+    return ServiceError.bad_request("Match is empty")
+  }
+  for k, _v in equals {
+    _ = _v
+    if k == "id" || k == "_id" {
+      return ServiceError.bad_request("id cannot be used in patch_where match")
+    }
+    if k.starts_with("$") {
+      return ServiceError.bad_request("Operator keys are not allowed in patch_where match: ${k}")
+    }
+    if !known_field(schema, k) {
+      return ServiceError.bad_request("Unknown match field: ${k}")
+    }
+  }
+}

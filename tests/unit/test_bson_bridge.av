@@ -1,0 +1,339 @@
+// Regression tests for alumna-mongo BSON bridge, extended query ops, and audit fixes.
+
+import alumna.error { ServiceError }
+import alumna.query { Query }
+import alumna.schema { Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo.bson_bridge {
+  decode_record_bson,
+  encode_find_and_modify_after_opts_bson,
+  encode_oid_filter_bson,
+  encode_record_bson,
+  encode_session_opts_bson,
+  encode_simple_find_opts_bson,
+  encode_update_doc_bson,
+  extract_bson_count
+}
+import alumna_mongo.query { build_query_filter_json, is_safe_field_path }
+import bson { BsonIter, BsonWriter, DateTime, ObjectId, type_int64 }
+import std.testing
+import std.time
+
+fn bad_utf8_str: String {
+  b = Buf.new(4)
+  b.push_byte(255)
+  b.push_byte(254)
+  b.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("BSON bridge roundtrip, Int64 encoding, _id precedence, NUL/depth guards", () {
+    oid = "507f1f77bcf86cd799439011"
+    rec: Record = [
+      "id": "ignored",
+      "_id": "ignored2",
+      "name": "Ada",
+      "age": 34,
+      "active": true,
+      "inactive": false,
+      "score": 98.5,
+      "empty": nil
+    ]
+    raw = encode_record_bson(oid, rec) else e { panic(e.message()) }
+    dec = decode_record_bson(raw) else e { panic(e.message()) }
+    t.check_eq(switch dec.get("id") { case s: String { s } else { "" } }, oid, "oid roundtrip")
+    t.check_eq(switch dec.get("age") { case n: Int { n } else { -1 } }, 34, "int roundtrip")
+    t.check_eq(switch dec.get("active") { case b: Bool { b } else { false } }, true, "bool true roundtrip")
+    t.check_eq(switch dec.get("inactive") { case b: Bool { b } else { true } }, false, "bool false roundtrip")
+    t.check_eq(switch dec.get("score") { case f: Float64 { f } else { 0.0 } }, 98.5, "float roundtrip")
+
+    // Verify Int is encoded as BSON Int64 (tag 0x12) for partial unique index compatibility
+    it = BsonIter.open(raw) else e { panic(e.message()) }
+    age_tag = 0
+    while true {
+      more = it.next() else e { panic(e.message()) }
+      if !more { break }
+      k = it.key() else _ { "" }
+      if k == "age" { age_tag = it.tag }
+    }
+    t.check_eq(age_tag, type_int64, "small Int encoded as BSON Int64 (long)")
+
+    // Full fallback decode path: nested doc (with _id inside), array, datetime, binary, int32, regex
+    ts = time.from_unix_ms(1700000000123)
+    bin_data = "hi\u{0}bin".bytes
+    sub_doc: Record = ["inner": "v", "flag": true]
+    arr_val: Array(AnyData) = [1, "x", nil, false]
+    rich: Record = [
+      "name": "Ada",
+      "ts": ts,
+      "bin": bin_data,
+      "sub": sub_doc,
+      "arr": arr_val
+    ]
+    raw_rich = encode_record_bson(oid, rich) else e { panic(e.message()) }
+    dec_rich = decode_record_bson(raw_rich) else e { panic(e.message()) }
+    t.check_eq(switch dec_rich.get("id") { case s: String { s } else { "" } }, oid, "rich doc id")
+    t.check_eq(switch dec_rich.get("ts") { case tm: time.Time { tm.unix_ms() } else { 0 } }, 1700000000123, "rich doc datetime")
+    t.check_eq(switch dec_rich.get("bin") { case bs: Bytes { bs.size } else { 0 } }, bin_data.size, "rich doc binary")
+
+    // Manually construct BSON with int32, double, bool, null, oid, regex, and nested _id to cover all bson_val_to_any arms
+    oid_obj = ObjectId.parse(oid) else e { panic(e.message()) }
+    w_all = BsonWriter.new(256)
+    st_all = w_all.begin_doc()
+    _ = w_all.write_oid("_id", oid_obj)
+    _ = w_all.write_int32("i32", 7)
+    _ = w_all.write_int64("i64", 9)
+    _ = w_all.write_double("dbl", 1.5)
+    _ = w_all.write_bool("fl", true)
+    _ = w_all.write_null("nu")
+    _ = w_all.write_string("st", "s")
+    _ = w_all.write_datetime("dt", DateTime.from_time(ts))
+    w_all.buf.push_byte(11)
+    w_all.buf.push_str("rx")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_str("abc")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_str("i")
+    w_all.buf.push_byte(0)
+    // UUID binary subtype 4 (16 bytes)
+    w_all.buf.push_byte(5)
+    w_all.buf.push_str("uuid")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(16)
+    w_all.buf.push_byte(4)
+    for bi in 0..16 {
+      w_all.buf.push_byte(bi)
+    }
+    // Decimal128 (tag 19, 16 bytes: value 0)
+    w_all.buf.push_byte(19)
+    w_all.buf.push_str("dec")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i64_le(0)
+    w_all.buf.push_i64_le(0x3040000000000000)
+    // Timestamp (tag 17: inc=2, t=100)
+    w_all.buf.push_byte(17)
+    w_all.buf.push_str("tsp")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(2)
+    w_all.buf.push_i32_le(100)
+    // Code (tag 13)
+    w_all.buf.push_byte(13)
+    w_all.buf.push_str("cd")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(3)
+    w_all.buf.push_str("fn")
+    w_all.buf.push_byte(0)
+    // Symbol (tag 14)
+    w_all.buf.push_byte(14)
+    w_all.buf.push_str("sym")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(4)
+    w_all.buf.push_str("tok")
+    w_all.buf.push_byte(0)
+    // CodeWithScope (tag 15: total_len=4+4+3+5=16)
+    w_all.buf.push_byte(15)
+    w_all.buf.push_str("cws")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(16)
+    w_all.buf.push_i32_le(3)
+    w_all.buf.push_str("js")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(5)
+    w_all.buf.push_byte(0)
+    // DbPointer (tag 12: ns + 12-byte oid)
+    w_all.buf.push_byte(12)
+    w_all.buf.push_str("dbp")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_i32_le(4)
+    w_all.buf.push_str("a.b")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_bytes(oid_obj.bytes)
+    // MinKey (255), MaxKey (127), Undefined (6)
+    w_all.buf.push_byte(255)
+    w_all.buf.push_str("mn")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_byte(127)
+    w_all.buf.push_str("mx")
+    w_all.buf.push_byte(0)
+    w_all.buf.push_byte(6)
+    w_all.buf.push_str("ud")
+    w_all.buf.push_byte(0)
+    _ = w_all.end_doc(st_all)
+    dec_all = decode_record_bson(w_all.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(switch dec_all.get("i32") { case n: Int { n } else { 0 } }, 7, "fallback int32")
+    t.check_eq(switch dec_all.get("i64") { case n: Int { n } else { 0 } }, 9, "fallback int64")
+    t.check_eq(switch dec_all.get("dbl") { case f: Float64 { f } else { 0.0 } }, 1.5, "fallback double")
+    t.check_eq(switch dec_all.get("rx") { case s: String { s } else { "" } }, "abc", "fallback regex")
+    t.check_eq(switch dec_all.get("uuid") { case s: String { s } else { "" } }, "00010203-0405-0607-0809-0a0b0c0d0e0f", "fallback uuid")
+    t.check_eq(switch dec_all.get("dec") { case s: String { s } else { "" } }, "0", "fallback decimal128")
+    t.check_eq(switch dec_all.get("tsp") { case s: String { s } else { "" } }, "100:2", "fallback timestamp")
+    t.check_eq(switch dec_all.get("cd") { case s: String { s } else { "" } }, "fn", "fallback code")
+    t.check_eq(switch dec_all.get("sym") { case s: String { s } else { "" } }, "tok", "fallback symbol")
+    t.check_eq(switch dec_all.get("cws") { case s: String { s } else { "" } }, "js", "fallback code_w_scope")
+    t.check_eq(switch dec_all.get("dbp") { case s: String { s } else { "" } }, "a.b:${oid}", "fallback dbpointer")
+    t.check_eq(switch dec_all.get("mn") { case s: String { s } else { "" } }, "$minKey", "fallback min_key")
+    t.check_eq(switch dec_all.get("mx") { case s: String { s } else { "" } }, "$maxKey", "fallback max_key")
+    t.check_eq(switch dec_all.get("ud") { case s: String { s } else { "" } }, "$undefined", "fallback undef")
+
+    // Fast-path int32 + no _id
+    w_i32 = BsonWriter.new(32)
+    st_i32 = w_i32.begin_doc()
+    _ = w_i32.write_int32("cnt", 42)
+    _ = w_i32.end_doc(st_i32)
+    dec_i32 = decode_record_bson(w_i32.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(switch dec_i32.get("cnt") { case n: Int { n } else { 0 } }, 42, "fast-path int32")
+
+    // Literal "id" field after _id must not overwrite _id
+    w = BsonWriter.new(64)
+    st = w.begin_doc()
+    _ = w.write_oid("_id", oid_obj)
+    _ = w.write_string("id", "forged")
+    _ = w.end_doc(st)
+    dec2 = decode_record_bson(w.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(switch dec2.get("id") { case s: String { s } else { "" } }, oid, "_id takes precedence over literal id")
+
+    // Invalid OIDs
+    if _ = encode_oid_filter_bson("bad") { t.fail("bad oid filter") } else _ { t.check(true, "bad oid filter rejected") }
+    if _ = encode_record_bson("bad", rec) { t.fail("bad oid record") } else _ { t.check(true, "bad oid record rejected") }
+
+    // Non-finite float rejected
+    nan_val = 0.0 / 0.0
+    if _ = encode_record_bson(oid, ["x": nan_val]) { t.fail("NaN") } else _ { t.check(true, "NaN rejected") }
+
+    // Nesting depth == 128 succeeds; depth > 128 rejected (both Hash and Array)
+    ok_deep: Record = ["leaf": 1]
+    for _i in 0..128 {
+      wrap: Record = ["n": ok_deep]
+      ok_deep = wrap
+    }
+    _ = encode_record_bson(oid, ok_deep) else e { panic("depth 128 should succeed: ${e.message()}") }
+    t.check(true, "depth 128 accepted")
+    too_deep: Record = ["n": ok_deep]
+    if _ = encode_record_bson(oid, too_deep) { t.fail("deep hash nesting") } else _ { t.check(true, "hash depth > 128 rejected") }
+    deep_arr: Array(AnyData) = [ok_deep]
+    if _ = encode_record_bson(oid, ["a": deep_arr]) { t.fail("deep array nesting") } else _ { t.check(true, "array depth > 128 rejected") }
+
+    // Embedded NUL & invalid UTF-8 keys rejected across all AnyData variants
+    bad_utf8 = bad_utf8_str()
+    nul_k = "a\u{0}b"
+    arr: Array(AnyData) = [1]
+    sub: Record = ["x": 1]
+    if _ = encode_record_bson(oid, [nul_k: nil]) { t.fail("NUL nil") } else _ { t.check(true, "NUL key nil rejected") }
+    if _ = encode_record_bson(oid, [nul_k: true]) { t.fail("NUL bool") } else _ { t.check(true, "NUL key bool rejected") }
+    if _ = encode_record_bson(oid, [nul_k: 1]) { t.fail("NUL int") } else _ { t.check(true, "NUL key int rejected") }
+    if _ = encode_record_bson(oid, [nul_k: 1.5]) { t.fail("NUL float") } else _ { t.check(true, "NUL key float rejected") }
+    if _ = encode_record_bson(oid, [nul_k: "s"]) { t.fail("NUL str") } else _ { t.check(true, "NUL key str rejected") }
+    if _ = encode_record_bson(oid, [nul_k: ts]) { t.fail("NUL time") } else _ { t.check(true, "NUL key time rejected") }
+    if _ = encode_record_bson(oid, [nul_k: bin_data]) { t.fail("NUL bin") } else _ { t.check(true, "NUL key bin rejected") }
+    if _ = encode_record_bson(oid, [nul_k: arr]) { t.fail("NUL arr") } else _ { t.check(true, "NUL key in array rejected") }
+    if _ = encode_record_bson(oid, [bad_utf8: arr]) { t.fail("bad utf8 arr") } else _ { t.check(true, "bad UTF-8 key in array rejected") }
+    if _ = encode_record_bson(oid, [nul_k: sub]) { t.fail("NUL hash") } else _ { t.check(true, "NUL key in hash rejected") }
+    if _ = encode_record_bson(oid, [bad_utf8: sub]) { t.fail("bad utf8 hash") } else _ { t.check(true, "bad UTF-8 key in hash rejected") }
+    t.check(!is_safe_field_path("a\u{0}b", true), "is_safe_field_path rejects NUL byte")
+
+    // Session opts, findAndModify opts, simple find opts, update doc BSON
+    t.check_eq(encode_session_opts_bson(0).size, 0, "session_id 0 -> empty bytes")
+    t.check(encode_session_opts_bson(7).size > 5, "session_id 7 -> BSON doc")
+    t.check(encode_find_and_modify_after_opts_bson(0).size > 5, "fam opts no session")
+    t.check(encode_find_and_modify_after_opts_bson(7).size > encode_find_and_modify_after_opts_bson(0).size, "fam opts with session")
+    t.check_eq(encode_simple_find_opts_bson(nil, nil, 0).size, 0, "simple find opts empty")
+    t.check_eq(encode_simple_find_opts_bson(nil, 0, 0).size, 0, "simple find opts skip=0 empty")
+    t.check_eq(encode_simple_find_opts_bson(10, 0, 0).size, encode_simple_find_opts_bson(10, nil, 0).size, "simple find opts omits skip=0")
+    t.check(encode_simple_find_opts_bson(10, 5, 7).size > 5, "simple find opts full")
+    flt = encode_oid_filter_bson(oid) else e { panic(e.message()) }
+    t.check(flt.size == 22, "oid filter BSON is 22 bytes")
+
+    upd_both = encode_update_doc_bson(["name": "Bob"], ["old"]) else e { panic(e.message()) }
+    t.check(upd_both.size > 5, "encode_update_doc_bson both")
+    upd_empty = encode_update_doc_bson(Hash(String, AnyData).new(), []) else e { panic(e.message()) }
+    t.check_eq(upd_empty.size, 5, "encode_update_doc_bson empty")
+    if _ = encode_update_doc_bson(Hash(String, AnyData).new(), [nul_k]) { t.fail("NUL unset") } else _ { t.check(true, "NUL unset rejected") }
+
+    // Malformed BSON decode error paths
+    if _ = decode_record_bson("123".bytes) { t.fail("short bson") } else _ { t.check(true, "short bson rejected") }
+    // Truncated element (valid 10-byte doc header, unknown tag 0x77)
+    bad_el = Buf.new(10)
+    bad_el.push_i32_le(10)
+    bad_el.push_byte(119)
+    bad_el.push_str("k")
+    bad_el.push_byte(0)
+    bad_el.push_byte(0)
+    bad_el.push_byte(0)
+    bad_el.push_byte(0)
+    if _ = decode_record_bson(bad_el.to_bytes()) { t.fail("bad tag") } else _ { t.check(true, "unknown tag rejected") }
+    // Invalid UTF-8 key
+    bad_k = Buf.new(16)
+    bad_k.push_i32_le(8)
+    bad_k.push_byte(10) // null
+    bad_k.push_byte(255)
+    bad_k.push_byte(0)
+    bad_k.push_byte(0)
+    if _ = decode_record_bson(bad_k.to_bytes()) { t.fail("bad utf8 key") } else _ { t.check(true, "bad utf8 key rejected") }
+    // Invalid UTF-8 string value
+    bad_s = Buf.new(16)
+    bad_s.push_i32_le(14)
+    bad_s.push_byte(2) // string
+    bad_s.push_str("a")
+    bad_s.push_byte(0)
+    bad_s.push_i32_le(2)
+    bad_s.push_byte(255)
+    bad_s.push_byte(0)
+    bad_s.push_byte(0)
+    if _ = decode_record_bson(bad_s.to_bytes()) { t.fail("bad utf8 str") } else _ { t.check(true, "bad utf8 str rejected") }
+    // Fallback decode error: valid datetime element followed by bad UTF-8 string element
+    bad_fb = Buf.new(32)
+    bad_fb.push_i32_le(25)
+    bad_fb.push_byte(9) // datetime
+    bad_fb.push_str("t")
+    bad_fb.push_byte(0)
+    bad_fb.push_i64_le(1000)
+    bad_fb.push_byte(2) // string with invalid UTF-8
+    bad_fb.push_str("s")
+    bad_fb.push_byte(0)
+    bad_fb.push_i32_le(2)
+    bad_fb.push_byte(255)
+    bad_fb.push_byte(0)
+    bad_fb.push_byte(0)
+    if _ = decode_record_bson(bad_fb.to_bytes()) { t.fail("bad fallback") } else _ { t.check(true, "bad fallback rejected") }
+
+    // extract_bson_count: i32, i64, missing, wrong type, malformed
+    rw = BsonWriter.new(64)
+    rst = rw.begin_doc()
+    _ = rw.write_int32("matchedCount", 3)
+    _ = rw.write_int64("deletedCount", 5)
+    _ = rw.write_string("other", "x")
+    _ = rw.end_doc(rst)
+    t.check_eq(extract_bson_count(rw.to_bytes(), "matchedCount"), 3, "extract_bson_count reads i32")
+    t.check_eq(extract_bson_count(rw.to_bytes(), "deletedCount"), 5, "extract_bson_count reads i64")
+    t.check_eq(extract_bson_count(rw.to_bytes(), "other"), 0, "extract_bson_count non-int -> 0")
+    t.check_eq(extract_bson_count(rw.to_bytes(), "missing"), 0, "extract_bson_count missing -> 0")
+    t.check_eq(extract_bson_count("123".bytes, "n"), 0, "extract_bson_count short -> 0")
+    t.check_eq(extract_bson_count(bad_el.to_bytes(), "n"), 0, "extract_bson_count bad elem -> 0")
+    t.check_eq(extract_bson_count(bad_k.to_bytes(), "n"), 0, "extract_bson_count bad key -> 0")
+    nil
+  })
+
+  t.test("Extended query ops ($regex, $exists, $contains, $or) and duplicate-op $and wrapping", () {
+    sc = Schema.new().str("name").int("score")
+
+    // Combining $contains and $regex on the same field wraps both in $and (no duplicate $regex key)
+    q_dup = Query.parse([("name[$contains]", "foo.bar"), ("name[$regex]", "^foo")])
+    f_dup = build_query_filter_json(q_dup, sc) else e { panic(e.message()) }
+    t.check(f_dup.starts_with("{\"$and\":["), "$contains + $regex wrapped in $and")
+    t.check(f_dup.contains("foo\\\\.bar"), "$contains escapes regex metacharacters")
+
+    // $or + base filter combined cleanly
+    q_or = Query.parse([("name[$exists]", "true"), ("$or[0][name]", "Ada"), ("$or[1][score][$gte]", "90")])
+    f_or = build_query_filter_json(q_or, sc) else e { panic(e.message()) }
+    t.check(f_or.contains("\"$or\":[") && f_or.contains("\"$exists\":true"), "$or and $exists encoded")
+
+    // Embedded NUL in $contains / $regex rejected with 400
+    q_nul = Query.parse([("name[$contains]", "a\u{0}b")])
+    if _ = build_query_filter_json(q_nul, sc) { t.fail("NUL contains") } else e { t.check_eq(e.status, 400, "NUL in $contains -> 400") }
+    nil
+  })
+
+  t.finish()
+}

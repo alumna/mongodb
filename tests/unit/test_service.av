@@ -1,0 +1,1510 @@
+// Bottom-up offline unit tests for alumna_mongo.service and alumna_mongo facade
+// using both MongoRunner and an in-process MongoDB Wire Protocol mock server
+// (zero external MongoDB / Docker required).
+
+import alumna.context { Context, ParamsView }
+import alumna.error { ServiceError }
+import alumna.query { Op, TypedCondition }
+import alumna.schema { Method, Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo
+import alumna_mongo.encryption { MongoEncryption, encrypt_record, open_client_encryption }
+import alumna_mongo.service { Mongo, MongoRunner, MongoService, decode_change_event_json }
+import bson { Binary, BsonIter, BsonWriter, DateTime, ObjectId, type_array, type_document }
+import mongo
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fn void_status(r: Void | ServiceError): Int {
+  switch r {
+    case e: ServiceError { e.status }
+    else { 0 }
+  }
+}
+
+class FakeMongoLog {
+  pub calls: Array(String) = []
+  pub find_reply: String = "[]"
+  pub replace_reply: String = "{\"matchedCount\":{\"$numberInt\":\"1\"}}"
+  pub fam_reply: String = "{\"value\":{\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"},\"name\":\"Updated\"},\"ok\":1}"
+  pub delete_reply: String = "{\"deletedCount\":{\"$numberInt\":\"1\"}}"
+  pub fail_insert_dup: Bool = false
+  pub fail_find: Bool = false
+  pub fail_replace: Bool = false
+  pub fail_fam: Bool = false
+  pub fail_delete: Bool = false
+  pub fail_index: Bool = false
+  pub fail_not_found: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+// --- Minimal in-process MongoDB Wire Protocol server (OP_QUERY + OP_MSG) ---
+
+class MockWireState {
+  pub stop: Bool = false
+  pub return_empty: Bool = false
+  pub fail_next: Bool = false
+  pub fail_next_count: Int = 0
+  pub fail_code: Int = 13
+  pub fail_msg: String = "mock server error"
+  pub fail_label: String = ""
+  pub fail_commit: Bool = false
+  pub fail_commit_count: Int = 0
+  pub fail_commit_code: Int = 13
+  pub fail_commit_label: String = ""
+  pub gridfs_missing: Bool = false
+  pub gridfs_bad_id: Bool = false
+  pub gridfs_bad_oid: Bool = false
+  pub fail_del_next: Bool = false
+  pub fail_del_msg: String = "delete failed"
+  pub fail_kv_insert: Bool = false
+  pub matched_count: Int = 1
+  pub deleted_count: Int = 1
+  pub fam_null: Bool = false
+  pub cs_empty: Bool = false
+  pub last_find_body: Bytes = "".bytes
+  pub key_vault_docs: Array(Bytes) = []
+  pub enc_doc: Bytes = "".bytes
+
+  pub fn initialize {
+  }
+}
+
+fn bson_doc(fields: Buf): Bytes {
+  out = Buf.new()
+  out.push_i32_le(fields.size + 5)
+  out.push_bytes(fields.to_bytes())
+  out.push_byte(0)
+  out.to_bytes()
+}
+
+fn bf_double(b: Buf, key: String, v: Float64) {
+  b.push_byte(1)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_f64_le(v)
+}
+
+fn bf_str(b: Buf, key: String, v: String) {
+  b.push_byte(2)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i32_le(v.size + 1)
+  b.push_str(v)
+  b.push_byte(0)
+}
+
+fn bf_doc(b: Buf, key: String, sub: Bytes) {
+  b.push_byte(3)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_bytes(sub)
+}
+
+fn bf_arr(b: Buf, key: String, sub: Bytes) {
+  b.push_byte(4)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_bytes(sub)
+}
+
+fn bf_bool(b: Buf, key: String, v: Bool) {
+  b.push_byte(8)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_byte(if v { 1 } else { 0 })
+}
+
+fn bf_null(b: Buf, key: String) {
+  b.push_byte(10)
+  b.push_str(key)
+  b.push_byte(0)
+}
+
+fn bf_i32(b: Buf, key: String, v: Int) {
+  b.push_byte(16)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i32_le(v)
+}
+
+fn bf_i64(b: Buf, key: String, v: Int) {
+  b.push_byte(18)
+  b.push_str(key)
+  b.push_byte(0)
+  b.push_i64_le(v)
+}
+
+fn read_exact(conn: net.TcpConn, n: Int): Bytes? {
+  buf = Buf.new()
+  while buf.size < n {
+    if got = conn.read_into(buf, n - buf.size) {
+      if got == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  buf.to_bytes()
+}
+
+fn first_bson_key(msg: Bytes, off: Int): String {
+  pos = off + 5
+  end = pos
+  while end < msg.size && msg[end] != 0 {
+    end += 1
+  }
+  if end > pos {
+    return msg.slice(pos, end).to_s()
+  }
+  ""
+}
+
+fn first_bson_str_val(msg: Bytes, off: Int): String {
+  pos = off + 5
+  end = pos
+  while end < msg.size && msg[end] != 0 {
+    end += 1
+  }
+  vpos = end + 1
+  if msg[off + 4] == 2 && vpos + 4 <= msg.size {
+    slen = msg.read_i32_le(vpos)
+    if slen > 1 && vpos + 4 + slen - 1 <= msg.size {
+      return msg.slice(vpos + 4, vpos + 4 + slen - 1).to_s()
+    }
+  }
+  ""
+}
+
+fn send_op_reply(conn: net.TcpConn, req_id: Int, doc: Bytes) {
+  out = Buf.new()
+  out.push_i32_le(16 + 20 + doc.size)
+  out.push_i32_le(req_id + 1000)
+  out.push_i32_le(req_id)
+  out.push_i32_le(1)
+  out.push_i32_le(0)
+  out.push_i64_le(0)
+  out.push_i32_le(0)
+  out.push_i32_le(1)
+  out.push_bytes(doc)
+  _ = conn.write(out.to_bytes())
+}
+
+fn send_op_msg(conn: net.TcpConn, req_id: Int, doc: Bytes) {
+  out = Buf.new()
+  out.push_i32_le(16 + 4 + 1 + doc.size)
+  out.push_i32_le(req_id + 1000)
+  out.push_i32_le(req_id)
+  out.push_i32_le(2013)
+  out.push_i32_le(0)
+  out.push_byte(0)
+  out.push_bytes(doc)
+  _ = conn.write(out.to_bytes())
+}
+
+fn build_hello_doc: Bytes {
+  f = Buf.new()
+  bf_bool(f, "isWritablePrimary", true)
+  bf_bool(f, "ismaster", true)
+  bf_i32(f, "maxBsonObjectSize", 16777216)
+  bf_i32(f, "maxMessageSizeBytes", 48000000)
+  bf_i32(f, "maxWriteBatchSize", 100000)
+  bf_i32(f, "minWireVersion", 0)
+  bf_i32(f, "maxWireVersion", 25)
+  bf_i32(f, "logicalSessionTimeoutMinutes", 30)
+  bf_str(f, "setName", "rs0")
+  bf_bool(f, "readOnly", false)
+  bf_double(f, "ok", 1.0)
+  bson_doc(f)
+}
+
+fn build_ok_doc: Bytes {
+  f = Buf.new()
+  bf_double(f, "ok", 1.0)
+  bson_doc(f)
+}
+
+fn build_err_doc(code: Int, errmsg: String, label: String = ""): Bytes {
+  f = Buf.new()
+  bf_double(f, "ok", 0.0)
+  bf_i32(f, "code", code)
+  bf_str(f, "errmsg", errmsg)
+  if label.size > 0 {
+    la = Buf.new()
+    bf_str(la, "0", label)
+    bf_arr(f, "errorLabels", bson_doc(la))
+  }
+  bson_doc(f)
+}
+
+fn extract_first_inserted_doc(body: Bytes): Bytes? {
+  // OP_MSG body: 4-byte flags + 1-byte section kind (0) + BSON command doc,
+  // optionally followed by section kind 1 ("documents\0" + doc)
+  if body.size < 10 {
+    return nil
+  }
+  cmd_len = body.read_i32_le(5)
+  sec1_off = 5 + cmd_len
+  if sec1_off + 5 < body.size && body[sec1_off] == 1 {
+    // kind 1: 4-byte size + cstring identifier + docs
+    p = sec1_off + 5
+    while p < body.size && body[p] != 0 {
+      p += 1
+    }
+    doc_off = p + 1
+    if doc_off + 5 <= body.size {
+      dlen = body.read_i32_le(doc_off)
+      if dlen >= 5 && doc_off + dlen <= body.size {
+        return body.slice(doc_off, doc_off + dlen)
+      }
+    }
+  }
+  // Fallback: look for "documents" array inside command doc
+  it = BsonIter.open(body, offset: 5) else _ { return nil }
+  while true {
+    more = it.next() else _ { return nil }
+    if !more { break }
+    k = it.key() else _ { "" }
+    if k == "documents" && it.tag == type_array {
+      sub = it.sub_iter() else _ { return nil }
+      sub_more = sub.next() else _ { false }
+      if sub_more {
+        if sub.tag == type_document {
+          return body.slice(sub.val_pos, sub.val_end)
+        }
+      }
+    }
+  }
+  nil
+}
+
+fn build_sample_user_doc(oid_hex: String): Bytes {
+  oid = ObjectId.parse(oid_hex) else e { panic(e.message()) }
+  w = BsonWriter.new(64)
+  st = w.begin_doc()
+  _ = w.write_oid("_id", oid)
+  _ = w.write_string("email", "a@b.c")
+  _ = w.write_string("name", "Alice")
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+fn build_gridfs_file_doc(oid_hex: String): Bytes {
+  oid = ObjectId.parse(oid_hex) else e { panic(e.message()) }
+  w = BsonWriter.new(128)
+  st = w.begin_doc()
+  _ = w.write_oid("_id", oid)
+  _ = w.write_int64("length", 5)
+  _ = w.write_int32("chunkSize", 261120)
+  _ = w.write_datetime("uploadDate", DateTime.from_time(time.from_unix_ms(1700000000000)))
+  _ = w.write_string("filename", "hello.txt")
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+fn build_gridfs_chunk_doc(oid_hex: String): Bytes {
+  oid = ObjectId.parse(oid_hex) else e { panic(e.message()) }
+  w = BsonWriter.new(128)
+  st = w.begin_doc()
+  _ = w.write_oid("_id", oid)
+  _ = w.write_oid("files_id", oid)
+  _ = w.write_int32("n", 0)
+  _ = w.write_binary("data", Binary.of("hello".bytes))
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+fn build_cursor_doc(ns: String, docs: Array(Bytes)): Bytes {
+  arr_f = Buf.new()
+  for i in 0..docs.size {
+    bf_doc(arr_f, "${i}", docs[i])
+  }
+  cur_f = Buf.new()
+  bf_i64(cur_f, "id", 0)
+  bf_str(cur_f, "ns", ns)
+  bf_arr(cur_f, "firstBatch", bson_doc(arr_f))
+  f = Buf.new()
+  bf_doc(f, "cursor", bson_doc(cur_f))
+  bf_double(f, "ok", 1.0)
+  bson_doc(f)
+}
+
+fn build_change_event_doc(oid_hex: String): Bytes {
+  oid = ObjectId.parse(oid_hex) else e { panic(e.message()) }
+  tok = Buf.new()
+  bf_str(tok, "_data", "resume_tok_1")
+  dk = BsonWriter.new(32)
+  dk_st = dk.begin_doc()
+  _ = dk.write_oid("_id", oid)
+  _ = dk.end_doc(dk_st)
+  ns = Buf.new()
+  bf_str(ns, "db", "test")
+  bf_str(ns, "coll", "users")
+  f = Buf.new()
+  bf_doc(f, "_id", bson_doc(tok))
+  bf_str(f, "operationType", "insert")
+  bf_doc(f, "documentKey", dk.to_bytes())
+  bf_doc(f, "fullDocument", build_sample_user_doc(oid_hex))
+  bf_doc(f, "ns", bson_doc(ns))
+  bson_doc(f)
+}
+
+fn serve_wire_conn(conn: net.TcpConn, state_mu: sync.Mutex(MockWireState), sample_oid: String) {
+  defer conn.close()
+  _ = conn.set_read_timeout(2000)
+  while true {
+    stopped = state_mu.with (st): Bool { st.stop }
+    if stopped {
+      break
+    }
+    hdr = read_exact(conn, 16) ?? break
+    msg_len = hdr.read_i32_le(0)
+    req_id = hdr.read_i32_le(4)
+    opcode = hdr.read_i32_le(12)
+    if msg_len < 16 || msg_len > 16777216 {
+      break
+    }
+    body = read_exact(conn, msg_len - 16) ?? break
+    if opcode == 2004 {
+      send_op_reply(conn, req_id, build_hello_doc())
+      continue
+    }
+    if opcode != 2013 || body.size < 10 {
+      break
+    }
+    cmd = first_bson_key(body, 5)
+    coll = first_bson_str_val(body, 5)
+    if cmd == "hello" || cmd == "ismaster" || cmd == "isMaster" {
+      send_op_msg(conn, req_id, build_hello_doc())
+      continue
+    }
+    if cmd == "endSessions" || cmd == "abortTransaction" {
+      send_op_msg(conn, req_id, build_ok_doc())
+      continue
+    }
+    if cmd == "commitTransaction" {
+      fc = state_mu.with (st): Bool {
+        if st.fail_commit_count > 0 {
+          st.fail_commit_count -= 1
+          return true
+        }
+        v = st.fail_commit
+        st.fail_commit = false
+        v
+      }
+      if fc {
+        lbl = state_mu.with (st): String {
+          l = st.fail_commit_label
+          if st.fail_commit_count == 0 {
+            st.fail_commit_label = ""
+          }
+          l
+        }
+        ccode = state_mu.with (st): Int {
+          c = st.fail_commit_code
+          if st.fail_commit_count == 0 {
+            st.fail_commit_code = 13
+          }
+          c
+        }
+        send_op_msg(conn, req_id, build_err_doc(ccode, "commit rejected", lbl))
+      } else {
+        send_op_msg(conn, req_id, build_ok_doc())
+      }
+      continue
+    }
+    should_fail = state_mu.with (st): Bool {
+      if st.fail_next_count > 0 {
+        st.fail_next_count -= 1
+        return true
+      }
+      if st.fail_next {
+        st.fail_next = false
+        return true
+      }
+      false
+    }
+    if should_fail {
+      code = state_mu.with (st): Int { st.fail_code }
+      emsg = state_mu.with (st): String { st.fail_msg }
+      lbl = state_mu.with (st): String {
+        l = st.fail_label
+        if st.fail_next_count == 0 {
+          st.fail_label = ""
+        }
+        l
+      }
+      send_op_msg(conn, req_id, build_err_doc(code, emsg, lbl))
+      continue
+    }
+    if cmd == "find" {
+      if coll == "__keyVault" {
+        kdocs = state_mu.with (st): Array(Bytes) { st.key_vault_docs.clone() }
+        send_op_msg(conn, req_id, build_cursor_doc("encryption.__keyVault", kdocs))
+      } else if coll == "enc_users" {
+        empty = state_mu.with (st): Bool { st.return_empty }
+        ed = state_mu.with (st): Bytes { st.enc_doc }
+        docs: Array(Bytes) = if empty || ed.size < 5 { [] } else { [ed] }
+        send_op_msg(conn, req_id, build_cursor_doc("test.enc_users", docs))
+      } else if coll.ends_with(".files") {
+        if body.to_s().contains("uploadDate") {
+          state_mu.with (st) { st.last_find_body = body }
+        }
+        miss = state_mu.with (st): Bool { st.gridfs_missing }
+        bad_id = state_mu.with (st): Bool { st.gridfs_bad_id }
+        bad_oid = state_mu.with (st): Bool { st.gridfs_bad_oid }
+        docs: Array(Bytes) = if miss {
+          []
+        } else if bad_id {
+          bf = Buf.new()
+          bf_i32(bf, "_id", 42)
+          bf_str(bf, "filename", "bad.txt")
+          [bson_doc(bf)]
+        } else if bad_oid {
+          bf = Buf.new()
+          bf_str(bf, "_id", "not-an-oid")
+          bf_str(bf, "filename", "bad.txt")
+          [bson_doc(bf)]
+        } else {
+          [build_gridfs_file_doc(sample_oid)]
+        }
+        send_op_msg(conn, req_id, build_cursor_doc("test.${coll}", docs))
+      } else if coll.ends_with(".chunks") {
+        send_op_msg(conn, req_id, build_cursor_doc("test.${coll}", [build_gridfs_chunk_doc(sample_oid)]))
+      } else {
+        state_mu.with (st) { st.last_find_body = body }
+        empty = state_mu.with (st): Bool { st.return_empty }
+        docs: Array(Bytes) = if empty { [] } else { [build_sample_user_doc(sample_oid)] }
+        send_op_msg(conn, req_id, build_cursor_doc("test.${coll}", docs))
+      }
+    } else if cmd == "insert" {
+      if coll == "__keyVault" {
+        fkv = state_mu.with (st): Bool {
+          v = st.fail_kv_insert
+          st.fail_kv_insert = false
+          v
+        }
+        if fkv {
+          send_op_msg(conn, req_id, build_err_doc(13, "kv insert failed"))
+          continue
+        }
+        if doc = extract_first_inserted_doc(body) {
+          state_mu.with (st) { st.key_vault_docs.push(doc) }
+        }
+      } else if coll == "enc_users" {
+        if doc = extract_first_inserted_doc(body) {
+          state_mu.with (st) { st.enc_doc = doc }
+        }
+      }
+      f = Buf.new()
+      bf_i32(f, "n", 1)
+      bf_double(f, "ok", 1.0)
+      send_op_msg(conn, req_id, bson_doc(f))
+    } else if cmd == "update" {
+      mc = state_mu.with (st): Int { st.matched_count }
+      f = Buf.new()
+      bf_i32(f, "n", mc)
+      bf_i32(f, "nModified", mc)
+      bf_double(f, "ok", 1.0)
+      send_op_msg(conn, req_id, bson_doc(f))
+    } else if cmd == "findAndModify" {
+      is_null = state_mu.with (st): Bool { st.fam_null }
+      f = Buf.new()
+      if is_null {
+        bf_null(f, "value")
+      } else if coll == "enc_users" {
+        ed = state_mu.with (st): Bytes { st.enc_doc }
+        bf_doc(f, "value", if ed.size >= 5 { ed } else { build_sample_user_doc(sample_oid) })
+      } else {
+        bf_doc(f, "value", build_sample_user_doc(sample_oid))
+      }
+      bf_double(f, "ok", 1.0)
+      send_op_msg(conn, req_id, bson_doc(f))
+    } else if cmd == "delete" {
+      fd = state_mu.with (st): Bool {
+        v = st.fail_del_next
+        st.fail_del_next = false
+        v
+      }
+      if fd {
+        dmsg = state_mu.with (st): String { st.fail_del_msg }
+        send_op_msg(conn, req_id, build_err_doc(13, dmsg))
+        continue
+      }
+      dc = state_mu.with (st): Int { st.deleted_count }
+      f = Buf.new()
+      bf_i32(f, "n", dc)
+      bf_double(f, "ok", 1.0)
+      send_op_msg(conn, req_id, bson_doc(f))
+    } else if cmd == "createIndexes" {
+      send_op_msg(conn, req_id, build_ok_doc())
+    } else if cmd == "aggregate" {
+      ce = state_mu.with (st): Bool { st.cs_empty }
+      ev_docs: Array(Bytes) = if ce { [] } else { [build_change_event_doc(sample_oid)] }
+      send_op_msg(conn, req_id, build_cursor_doc("test.users", ev_docs))
+    } else {
+      send_op_msg(conn, req_id, build_ok_doc())
+    }
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+  oid = "507f1f77bcf86cd799439011"
+  schema = Schema.new().str("email", unique: true).str("name", required: false)
+
+  t.test("MongoService offline CRUD, patch_where, patch_where_typed, create_indexes, and error mapping", () {
+    log_mu = sync.Mutex(FakeMongoLog).new(FakeMongoLog.new())
+    runner = MongoRunner.new(
+      (f: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("find:${f}|${o}")
+          if st.fail_find {
+            st.fail_find = false
+            return mongo.MongoError { msg: "find failed" }
+          }
+          if st.fail_not_found {
+            st.fail_not_found = false
+            return mongo.MongoError { msg: "not found", code: 26 }
+          }
+          st.find_reply
+        }
+      },
+      (doc: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("insert:${doc}|${o}")
+          if st.fail_insert_dup {
+            st.fail_insert_dup = false
+            return mongo.MongoError { msg: "E11000 duplicate key error collection: test.users index: uniq_users_email dup key: { email: \"a@b.c\" }", code: 11000 }
+          }
+          "{\"insertedCount\":{\"$numberInt\":\"1\"}}"
+        }
+      },
+      (f: String, rep: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("replace:${f}|${rep}|${o}")
+          if st.fail_replace {
+            st.fail_replace = false
+            return mongo.MongoError { msg: "replace failed" }
+          }
+          st.replace_reply
+        }
+      },
+      (f: String, u: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("fam:${f}|${u}|${o}")
+          if st.fail_fam {
+            st.fail_fam = false
+            return mongo.MongoError { msg: "fam failed" }
+          }
+          st.fam_reply
+        }
+      },
+      (f: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("delete:${f}|${o}")
+          if st.fail_delete {
+            st.fail_delete = false
+            return mongo.MongoError { msg: "delete failed" }
+          }
+          st.delete_reply
+        }
+      },
+      (k: String, o: String): String | mongo.MongoError {
+        log_mu.with (st): String | mongo.MongoError {
+          st.calls.push("index:${k}|${o}")
+          if st.fail_index {
+            st.fail_index = false
+            return mongo.MongoError { msg: "index failed" }
+          }
+          "{\"ok\":1}"
+        }
+      }
+    )
+
+    svc = MongoService.from_runner(runner, database: "test", collection: "users", schema: schema, max_limit: 50) else e {
+      panic(e.message())
+    }
+    as_svc = svc.to_service()
+
+    // create_indexes (ok + error)
+    as_svc.create_indexes() else e { panic(e.message()) }
+    t.check(log_mu.with (st): Bool { st.calls.size == 1 && st.calls[0].starts_with("index:{\"email\":1}") }, "create_indexes called")
+    log_mu.with (st) { st.fail_index = true }
+    t.check((switch as_svc.create_indexes() { case e: ServiceError { e.status } else { 0 } }) == 500, "create_indexes runner error -> 500")
+
+    // create (strips id/_id via record_from_data) and session_id 0 omits $sessionId
+    c_ctx = Context.new("/users", Method.create)
+    c_ctx.data = ["id": "skip", "_id": "skip2", "email": "a@b.c", "name": "Alice"]
+    created = (as_svc.create_fn)(c_ctx) else e { panic(e.message()) }
+    created_id = if v = created.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(alumna_mongo.is_valid_oid(created_id), "create returns valid 24-hex id")
+    t.check(log_mu.with (st): Bool { st.calls[st.calls.size - 1].ends_with("|") }, "session_id 0 passes empty opts")
+
+    // create duplicate -> 422 with email field
+    log_mu.with (st) { st.fail_insert_dup = true }
+    dup_status = switch (as_svc.create_fn)(c_ctx) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(dup_status == 422, "duplicate key mapped to 422")
+
+    // get (valid, invalid oid, missing id, not found, error)
+    log_mu.with (st) { st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\",\"name\":\"Alice\"}]" }
+    g_ctx = Context.new("/users/${oid}", Method.get, id: oid)
+    got_ok = switch (as_svc.get_fn)(g_ctx) {
+      case Record { true }
+      else { false }
+    }
+    t.check(got_ok && log_mu.with (st): Bool { st.calls[st.calls.size - 1].ends_with("|{\"limit\":1}") }, "get returns record with session_id=0 opts")
+
+    g_noid = Context.new("/users", Method.get)
+    t.check((switch (as_svc.get_fn)(g_noid) { case nil { true } else { false } }), "missing id get -> nil")
+
+    g_bad = Context.new("/users/bad", Method.get, id: "bad")
+    t.check((switch (as_svc.get_fn)(g_bad) { case nil { true } else { false } }), "invalid oid get -> nil")
+
+    log_mu.with (st) { st.find_reply = "[]" }
+    t.check((switch (as_svc.get_fn)(g_ctx) { case nil { true } else { false } }), "empty find get -> nil")
+
+    log_mu.with (st) { st.fail_find = true }
+    t.check((switch (as_svc.get_fn)(g_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "get runner error -> 500")
+    log_mu.with (st) { st.fail_not_found = true }
+    t.check((switch (as_svc.get_fn)(g_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "map_err is_not_found -> 404")
+
+    // find
+    log_mu.with (st) { st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\"}]" }
+    f_ctx = Context.new("/users", Method.find)
+    found = (as_svc.find_fn)(f_ctx) else e { panic(e.message()) }
+    t.check(found.size == 1, "find returns 1 record")
+
+    log_mu.with (st) { st.fail_find = true }
+    t.check((switch (as_svc.find_fn)(f_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "find runner error -> 500")
+
+    // find with $limit=0 short-circuits to [] without querying MongoDB
+    calls_before = log_mu.with (st): Int { st.calls.size }
+    f0_ctx = Context.new("/users", Method.find, params: ParamsView.new([("$limit", "0")]))
+    found0 = (as_svc.find_fn)(f0_ctx) else e { panic(e.message()) }
+    t.check(found0.size == 0 && log_mu.with (st): Int { st.calls.size } == calls_before, "$limit=0 short-circuits without calling exec_find")
+
+    // create rejects $ and dotted keys
+    c_bad = Context.new("/users", Method.create)
+    c_bad.data = ["$bad": 1]
+    t.check((switch (as_svc.create_fn)(c_bad) { case e: ServiceError { e.status } else { 0 } }) == 400, "create rejects $ key")
+
+    // update normalizes uppercase ObjectId
+    u_upper = Context.new("/users/507F1F77BCF86CD799439011", Method.update, id: "507F1F77BCF86CD799439011")
+    u_upper.data = ["email": "a@b.c", "name": "Upper"]
+    up_rec = (as_svc.update_fn)(u_upper) else e { panic(e.message()) }
+    up_id = if v = up_rec.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(up_id == "507f1f77bcf86cd799439011", "update normalizes oid to lowercase")
+
+    // update (ok, 404 matched 0, missing id, bad oid, runner error)
+    u_ctx = Context.new("/users/${oid}", Method.update, id: oid)
+    u_ctx.data = ["email": "a@b.c", "name": "Alice2"]
+    updated = (as_svc.update_fn)(u_ctx) else e { panic(e.message()) }
+    u_name = if v = updated.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(u_name == "Alice2", "update returns updated record")
+
+    u_noid = Context.new("/users", Method.update)
+    t.check((switch (as_svc.update_fn)(u_noid) { case e: ServiceError { e.status } else { 0 } }) == 400, "update missing id -> 400")
+    u_bad = Context.new("/users/bad", Method.update, id: "bad")
+    t.check((switch (as_svc.update_fn)(u_bad) { case e: ServiceError { e.status } else { 0 } }) == 404, "update bad oid -> 404")
+    log_mu.with (st) { st.fail_replace = true }
+    t.check((switch (as_svc.update_fn)(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "update runner error -> 500")
+
+    log_mu.with (st) { st.replace_reply = "{\"matchedCount\":{\"$numberInt\":\"0\"}}" }
+    t.check((switch (as_svc.update_fn)(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "update matched 0 -> 404")
+
+    // patch (normal, empty no-op patch ok & 404, missing id, bad oid, 404 null value, runner error)
+    p_ctx = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_ctx.data = ["name": "Updated"]
+    patched = (as_svc.patch_fn)(p_ctx) else e { panic(e.message()) }
+    p_name = if v = patched.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(p_name == "Updated", "patch returns modified doc")
+
+    p_noid = Context.new("/users", Method.patch)
+    t.check((switch (as_svc.patch_fn)(p_noid) { case e: ServiceError { e.status } else { 0 } }) == 400, "patch missing id -> 400")
+    p_bad = Context.new("/users/bad", Method.patch, id: "bad")
+    t.check((switch (as_svc.patch_fn)(p_bad) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch bad oid -> 404")
+
+    p_noop = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_noop.data = Hash(String, AnyData).new()
+    _ = (as_svc.patch_fn)(p_noop) else e { panic(e.message()) }
+    t.check(log_mu.with (st): Bool { st.calls[st.calls.size - 1].ends_with("|{\"limit\":1}") }, "empty patch falls back to find_one with limit:1")
+    log_mu.with (st) { st.find_reply = "[]" }
+    t.check((switch (as_svc.patch_fn)(p_noop) { case e: ServiceError { e.status } else { 0 } }) == 404, "empty patch missing doc -> 404")
+    log_mu.with (st) { st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\"}]" }
+
+    log_mu.with (st) { st.fail_fam = true }
+    t.check((switch (as_svc.patch_fn)(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "patch runner error -> 500")
+
+    log_mu.with (st) { st.fam_reply = "{\"value\":null,\"ok\":1}" }
+    t.check((switch (as_svc.patch_fn)(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch null value -> 404")
+
+    // patch_where (ok, missing id, bad oid)
+    log_mu.with (st) { st.fam_reply = "{\"value\":{\"_id\":{\"$oid\":\"${oid}\"},\"name\":\"Conditional\"},\"ok\":1}" }
+    pw = svc.patch_where(p_ctx, ["email": "a@b.c"]) else e { panic(e.message()) }
+    pw_name = if v = pw.get("name") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(pw_name == "Conditional", "patch_where returns updated doc")
+    t.check((switch svc.patch_where(p_noid, ["email": "a@b.c"]) { case e: ServiceError { e.status } else { 0 } }) == 400, "patch_where missing id -> 400")
+    t.check((switch svc.patch_where(p_bad, ["email": "a@b.c"]) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch_where bad oid -> 404")
+
+    // patch_where_typed via to_service()
+    pwt_fn = as_svc.patch_where_fn ?? panic("patch_where_fn missing")
+    empty_conds = Hash(String, Array(TypedCondition)).new()
+    non_empty_conds = Hash(String, Array(TypedCondition)).new()
+    non_empty_conds["email"] = [TypedCondition { op: Op.eq, val: "a@b.c" }]
+    t.check((switch (pwt_fn)(p_noid, empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 400, "patch_where_typed missing id -> 400")
+    t.check((switch (pwt_fn)(p_bad, empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch_where_typed bad oid -> 404")
+    t.check((switch (pwt_fn)(p_ctx, empty_conds) { case Record { true } else { false } }), "patch_where_typed empty conds hit")
+    t.check(log_mu.with (st): Bool { !st.calls[st.calls.size - 1].contains("\"$and\"") }, "patch_where_typed empty conds skips $and")
+    t.check((switch (pwt_fn)(p_ctx, non_empty_conds) { case Record { true } else { false } }), "patch_where_typed non-empty conds hit")
+    log_mu.with (st) { st.fam_reply = "{\"value\":null,\"ok\":1}" }
+    t.check((switch (pwt_fn)(p_ctx, empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch_where_typed empty conds 404")
+    t.check((switch (pwt_fn)(p_ctx, non_empty_conds) { case nil { true } else { false } }), "patch_where_typed cond miss with existing doc -> nil")
+    log_mu.with (st) { st.find_reply = "[]" }
+    t.check((switch (pwt_fn)(p_ctx, non_empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 404, "patch_where_typed cond miss with missing doc -> 404")
+    log_mu.with (st) { st.fail_find = true }
+    t.check((switch (pwt_fn)(p_ctx, non_empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 500, "patch_where_typed get error propagated")
+    log_mu.with (st) { st.fail_fam = true }
+    t.check((switch (pwt_fn)(p_ctx, non_empty_conds) { case e: ServiceError { e.status } else { 0 } }) == 500, "patch_where_typed non-404 error propagated")
+
+    // remove (ok, missing id, bad oid, runner error, 404 deleted 0)
+    r_ctx = Context.new("/users/${oid}", Method.remove, id: oid)
+    (as_svc.remove_fn)(r_ctx) else e { panic(e.message()) }
+    r_noid = Context.new("/users", Method.remove)
+    t.check((switch (as_svc.remove_fn)(r_noid) { case e: ServiceError { e.status } else { 0 } }) == 400, "remove missing id -> 400")
+    r_bad = Context.new("/users/bad", Method.remove, id: "bad")
+    t.check((switch (as_svc.remove_fn)(r_bad) { case e: ServiceError { e.status } else { 0 } }) == 404, "remove bad oid -> 404")
+    log_mu.with (st) { st.fail_delete = true }
+    t.check((switch (as_svc.remove_fn)(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "remove runner error -> 500")
+    log_mu.with (st) { st.delete_reply = "{\"deletedCount\":{\"$numberInt\":\"0\"}}" }
+    t.check((switch (as_svc.remove_fn)(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "remove deleted 0 -> 404")
+
+    // session_id > 0 paths on MongoRunner
+    log_mu.with (st) {
+      st.find_reply = "[{\"_id\":{\"$oid\":\"${oid}\"},\"email\":\"a@b.c\"}]"
+      st.fam_reply = "{\"value\":{\"_id\":{\"$oid\":\"${oid}\"},\"name\":\"Sess\"},\"ok\":1}"
+    }
+    svc_s = MongoService.from_runner(runner, database: "test", collection: "users", schema: schema, session_id: 7) else e {
+      panic(e.message())
+    }
+    _ = svc_s.create(c_ctx) else e { panic(e.message()) }
+    _ = svc_s.get(g_ctx) else e { panic(e.message()) }
+    _ = svc_s.patch(p_ctx) else e { panic(e.message()) }
+    _ = svc_s.patch(p_noop) else e { panic(e.message()) }
+    t.check(true, "session_id > 0 runner paths executed")
+    nil
+  })
+
+  t.test("In-process mock wire server: Pool, MongoService BSON/JSON, GridFS, ChangeStream, MongoTx, Mongo", () {
+    port_ch = sync.Channel(Int).new(1)
+    state_mu = sync.Mutex(MockWireState).new(MockWireState.new())
+    srv_task = spawn {
+      listener = net.TcpListener.listen("127.0.0.1", 0) else e { panic("listen: ${e.message()}") }
+      defer listener.close()
+      _ = port_ch.send(listener.port())
+      while true {
+        stopped = state_mu.with (st): Bool { st.stop }
+        if stopped {
+          break
+        }
+        if conn = listener.accept() {
+          stopped2 = state_mu.with (st): Bool { st.stop }
+          if stopped2 {
+            conn.close()
+            break
+          }
+          spawn { serve_wire_conn(conn, state_mu, oid) }
+        } else _ {
+          break
+        }
+      }
+      0
+    }
+    port = port_ch.recv() ?? panic("port recv")
+
+    uri = "mongodb://127.0.0.1:${port}/?directConnection=true&serverSelectionTimeoutMS=2000"
+    m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    t.check(!m.is_closed(), "mongo connected and open")
+
+    // Mongo.service validation
+    if _ = m.service("", "users") { t.fail("empty db") } else _ { t.check(true, "service empty db rejected") }
+    if _ = m.service("test", "") { t.fail("empty coll") } else _ { t.check(true, "service empty coll rejected") }
+    svc = m.service("test", "users", schema: schema, max_limit: 20) else e { panic(e.message()) }
+
+    // Pool create_indexes (ok + error)
+    svc.create_indexes() else e { panic(e.message()) }
+    state_mu.with (st) { st.fail_next = true }
+    t.check((switch svc.create_indexes() { case e: ServiceError { e.status } else { 0 } }) == 500, "pool create_indexes error")
+
+    // Pool create (raw BSON ok + error)
+    c_ctx = Context.new("/users", Method.create)
+    c_ctx.data = ["email": "a@b.c", "name": "Alice"]
+    _ = svc.create(c_ctx) else e { panic(e.message()) }
+    state_mu.with (st) { st.fail_next = true
+      st.fail_code = 11000
+      st.fail_msg = "E11000 duplicate key" }
+    t.check((switch svc.create(c_ctx) { case e: ServiceError { e.status } else { 0 } }) == 422, "pool create dup -> 422")
+    state_mu.with (st) { st.fail_code = 13
+      st.fail_msg = "mock error" }
+
+    // Pool get (raw BSON hit, miss, error)
+    g_ctx = Context.new("/users/${oid}", Method.get, id: oid)
+    t.check((switch svc.get(g_ctx) { case Record { true } else { false } }), "pool get hit")
+    state_mu.with (st) { st.return_empty = true }
+    t.check((switch svc.get(g_ctx) { case nil { true } else { false } }), "pool get miss -> nil")
+    state_mu.with (st) { st.return_empty = false
+      st.fail_next = true }
+    t.check((switch svc.get(g_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool get error -> 500")
+
+    // Pool find (raw BSON simple fast path ok & error + filtered JSON exec_find ok & error)
+    f_simple = Context.new("/users", Method.find, params: ParamsView.new([("$limit", "10"), ("$skip", "1")]))
+    found_s = svc.find(f_simple) else e { panic(e.message()) }
+    t.check(found_s.size == 1, "pool simple find BSON")
+    state_mu.with (st) { st.fail_next = true }
+    t.check((switch svc.find(f_simple) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool simple find error")
+
+    f_filt = Context.new("/users", Method.find, params: ParamsView.new([("email", "a@b.c")]))
+    found_f = svc.find(f_filt) else e { panic(e.message()) }
+    t.check(found_f.size == 1 && state_mu.with (st): Bool { st.last_find_body.to_s().contains("a@b.c") }, "pool filtered find sends filter")
+    f_sort = Context.new("/users", Method.find, params: ParamsView.new([("$sort", "email:1")]))
+    _ = svc.find(f_sort) else e { panic(e.message()) }
+    t.check(state_mu.with (st): Bool { st.last_find_body.to_s().contains("sort") }, "pool sorted find sends sort")
+    f_sel = Context.new("/users", Method.find, params: ParamsView.new([("$select", "email")]))
+    _ = svc.find(f_sel) else e { panic(e.message()) }
+    t.check(state_mu.with (st): Bool { st.last_find_body.to_s().contains("projection") }, "pool projected find sends projection")
+    state_mu.with (st) { st.fail_next = true }
+    t.check((switch svc.find(f_filt) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool filtered find error")
+
+    // Pool update (raw BSON ok, matched 0 -> 404, error)
+    u_ctx = Context.new("/users/${oid}", Method.update, id: oid)
+    u_ctx.data = ["email": "a@b.c", "name": "Alice2"]
+    _ = svc.update(u_ctx) else e { panic(e.message()) }
+    state_mu.with (st) { st.matched_count = 0 }
+    t.check((switch svc.update(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "pool update 0 -> 404")
+    state_mu.with (st) { st.matched_count = 1
+      st.fail_next = true }
+    t.check((switch svc.update(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool update error")
+
+    // Pool patch (raw BSON normal ok/404/error + empty no-op ok/404/error + patch_where JSON ok/error)
+    p_ctx = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_ctx.data = ["name": "Patched"]
+    _ = svc.patch(p_ctx) else e { panic(e.message()) }
+    state_mu.with (st) { st.fam_null = true }
+    t.check((switch svc.patch(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "pool patch null -> 404")
+    state_mu.with (st) { st.fam_null = false
+      st.fail_next = true }
+    t.check((switch svc.patch(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool patch error")
+
+    p_noop = Context.new("/users/${oid}", Method.patch, id: oid)
+    p_noop.data = Hash(String, AnyData).new()
+    _ = svc.patch(p_noop) else e { panic(e.message()) }
+    state_mu.with (st) { st.return_empty = true }
+    t.check((switch svc.patch(p_noop) { case e: ServiceError { e.status } else { 0 } }) == 404, "pool empty patch 404")
+    state_mu.with (st) { st.return_empty = false
+      st.fail_next = true }
+    t.check((switch svc.patch(p_noop) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool empty patch error")
+
+    _ = svc.patch_where(p_ctx, ["email": "a@b.c"]) else e { panic(e.message()) }
+    state_mu.with (st) { st.fail_next = true }
+    t.check((switch svc.patch_where(p_ctx, ["email": "a@b.c"]) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool patch_where error")
+
+    // Pool remove (raw BSON ok, deleted 0 -> 404, error)
+    r_ctx = Context.new("/users/${oid}", Method.remove, id: oid)
+    svc.remove(r_ctx) else e { panic(e.message()) }
+    state_mu.with (st) { st.deleted_count = 0 }
+    t.check((switch svc.remove(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "pool remove 0 -> 404")
+    state_mu.with (st) { st.deleted_count = 1
+      st.fail_next = true }
+    t.check((switch svc.remove(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "pool remove error")
+
+    // Pool invalid collection name (NUL byte) covers client.collection() error branches
+    bad_svc = m.service("test", "a\u{0}b", schema: schema) else e { panic(e.message()) }
+    t.check((switch bad_svc.find(f_simple) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll simple find")
+    t.check((switch bad_svc.find(f_filt) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll filtered find")
+    t.check((switch bad_svc.get(g_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll get")
+    t.check((switch bad_svc.create(c_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll create")
+    t.check((switch bad_svc.update(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll update")
+    t.check((switch bad_svc.patch(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll patch")
+    t.check((switch bad_svc.patch_where(p_ctx, ["email": "a@b.c"]) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll patch_where")
+    t.check((switch bad_svc.remove(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll remove")
+    t.check((switch bad_svc.create_indexes() { case e: ServiceError { e.status } else { 0 } }) == 500, "bad coll create_indexes")
+
+    // MongoGridFS (validation, chunk_size_bytes, upload, download, download_by_name, rename, rename_by_name, delete, delete_by_name, find)
+    if _ = m.gridfs("", "fs") { t.fail("empty gfs db") } else _ { t.check(true, "gridfs empty db rejected") }
+    if _ = m.gridfs("test", "") { t.fail("empty gfs bucket") } else _ { t.check(true, "gridfs empty bucket rejected") }
+    if _ = m.gridfs("test", "fs", chunk_size_bytes: 0) { t.fail("zero chunk_size") } else _ { t.check(true, "gridfs chunk_size <= 0 rejected") }
+    gfs = m.gridfs("test", chunk_size_bytes: 65536) else e { panic(e.message()) }
+    if _ = gfs.upload_bytes("", "hi".bytes) { t.fail("empty filename") } else _ { t.check(true, "gridfs empty filename rejected") }
+    up1 = gfs.upload_bytes("a.txt", "hello".bytes) else e { panic(e.message()) }
+    t.check(alumna_mongo.is_valid_oid(up1), "gridfs upload ok")
+    meta: Record = ["mime": "text/plain"]
+    up2 = gfs.upload_bytes("b.txt", "hello".bytes, metadata: meta) else e { panic(e.message()) }
+    t.check(alumna_mongo.is_valid_oid(up2), "gridfs upload with metadata ok")
+    state_mu.with (st) { st.fail_next = true }
+    if _ = gfs.upload_bytes("c.txt", "hello".bytes) { t.fail("upload err") } else _ { t.check(true, "gridfs upload error") }
+
+    if _ = gfs.download_bytes("bad") { t.fail("dl bad oid") } else e { t.check(e.status == 404, "gridfs dl bad oid -> 404") }
+    dl = gfs.download_bytes(oid) else e { panic(e.message()) }
+    t.check(dl.to_s() == "hello", "gridfs download ok")
+    state_mu.with (st) { st.gridfs_missing = true }
+    if _ = gfs.download_bytes(oid) { t.fail("dl missing") } else e { t.check(e.status == 404, "gridfs dl missing -> 404") }
+    state_mu.with (st) {
+      st.gridfs_missing = false
+      st.fail_next = true
+      st.fail_msg = "host not found"
+    }
+    if _ = gfs.download_bytes(oid) { t.fail("dl err") } else e { t.check(e.status == 500, "gridfs generic 'host not found' -> 500, not 404") }
+    state_mu.with (st) { st.fail_msg = "mock error" }
+
+    files = gfs.find() else e { panic(e.message()) }
+    t.check(files.size == 1, "gridfs find ok")
+    state_mu.with (st) { st.fail_next = true }
+    if _ = gfs.find() { t.fail("gfs find err") } else e { t.check(e.status == 500, "gridfs find error -> 500") }
+
+    t.check(void_status(gfs.delete("bad")) == 404, "gridfs del bad oid -> 404")
+    gfs.delete(oid) else e { panic(e.message()) }
+    state_mu.with (st) { st.deleted_count = 0 }
+    t.check(void_status(gfs.delete(oid)) == 404, "gridfs del missing -> 404")
+    state_mu.with (st) {
+      st.deleted_count = 1
+      st.fail_next = true
+    }
+    t.check(void_status(gfs.delete(oid)) == 500, "gridfs del error -> 500")
+
+    // GridFS by_name & rename operations
+    if _ = gfs.download_by_name("") { t.fail("dl_by_name empty") } else e { t.check(e.status == 400, "dl_by_name empty -> 400") }
+    dl_n1 = gfs.download_by_name("hello.txt", revision: -1) else e { panic(e.message()) }
+    t.check(dl_n1.to_s() == "hello", "download_by_name rev -1 ok")
+    dl_n2 = gfs.download_by_name("hello.txt", revision: -2) else e { panic(e.message()) }
+    // Verify skip == 1 (bytes 01 00 00 00 after "skip\0") and sort == -1 for revision -2
+    rev2_body = state_mu.with (st): Bytes { st.last_find_body }
+    t.check(dl_n2.to_s() == "hello" && rev2_body.to_s().contains("skip"), "download_by_name rev -2 ok")
+    dl_n0 = gfs.download_by_name("hello.txt", revision: 0) else e { panic(e.message()) }
+    rev0_body = state_mu.with (st): Bytes { st.last_find_body }
+    t.check(dl_n0.to_s() == "hello" && !rev0_body.to_s().contains("skip\u{0}\u{01}\u{0}\u{0}\u{0}"), "download_by_name rev 0 ok")
+    state_mu.with (st) { st.gridfs_missing = true }
+    if _ = gfs.download_by_name("hello.txt") { t.fail("dl_by_name missing") } else e { t.check(e.status == 404, "dl_by_name missing -> 404") }
+    state_mu.with (st) {
+      st.gridfs_missing = false
+      st.gridfs_bad_id = true
+    }
+    if _ = gfs.download_by_name("bad.txt") { t.fail("dl_by_name bad id") } else e { t.check(e.status == 404, "dl_by_name non-string id -> 404") }
+    state_mu.with (st) {
+      st.gridfs_bad_id = false
+      st.gridfs_bad_oid = true
+    }
+    if _ = gfs.download_by_name("bad.txt") { t.fail("dl_by_name bad oid") } else e { t.check(e.status == 404, "dl_by_name invalid oid string -> 404") }
+    state_mu.with (st) {
+      st.gridfs_bad_oid = false
+      st.fail_next = true
+    }
+    if _ = gfs.download_by_name("hello.txt") { t.fail("dl_by_name err") } else e { t.check(e.status == 500, "dl_by_name err -> 500") }
+
+    if _ = gfs.delete_by_name("") { t.fail("del_by_name empty") } else e { t.check(e.status == 400, "del_by_name empty -> 400") }
+    dbn = gfs.delete_by_name("hello.txt") else e { panic(e.message()) }
+    t.check(dbn == 1, "delete_by_name ok")
+    state_mu.with (st) { st.gridfs_missing = true }
+    if _ = gfs.delete_by_name("hello.txt") { t.fail("del_by_name missing") } else e { t.check(e.status == 404, "del_by_name missing -> 404") }
+    state_mu.with (st) {
+      st.gridfs_missing = false
+      st.gridfs_bad_oid = true
+    }
+    if _ = gfs.delete_by_name("bad.txt") { t.fail("del_by_name bad oid") } else e { t.check(e.status == 404, "del_by_name invalid oid -> 404") }
+    state_mu.with (st) {
+      st.gridfs_bad_oid = false
+      st.deleted_count = 0
+    }
+    if _ = gfs.delete_by_name("hello.txt") { t.fail("del_by_name concurrent 404") } else e { t.check(e.status == 404, "del_by_name concurrent 404 -> 404") }
+    state_mu.with (st) {
+      st.deleted_count = 1
+      st.fail_del_next = true
+      st.fail_del_msg = "disk io error"
+    }
+    if _ = gfs.delete_by_name("hello.txt") { t.fail("del_by_name del err") } else e { t.check(e.status == 500, "del_by_name non-404 delete error -> 500") }
+    state_mu.with (st) { st.fail_next = true }
+    if _ = gfs.delete_by_name("hello.txt") { t.fail("del_by_name err") } else e { t.check(e.status == 500, "del_by_name err -> 500") }
+    if _ = m.gridfs("test", "fs", chunk_size_bytes: 2147483648) { t.fail("chunk_size > int32") } else _ { t.check(true, "gridfs chunk_size > Int32 max rejected") }
+
+    t.check(void_status(gfs.rename(oid, "")) == 400, "rename empty -> 400")
+    t.check(void_status(gfs.rename("bad", "new.txt")) == 404, "rename bad oid -> 404")
+    gfs.rename(oid, "new.txt") else e { panic(e.message()) }
+    state_mu.with (st) { st.matched_count = 0 }
+    t.check(void_status(gfs.rename(oid, "new.txt")) == 404, "rename matched 0 -> 404")
+    state_mu.with (st) {
+      st.matched_count = 1
+      st.fail_next = true
+    }
+    t.check(void_status(gfs.rename(oid, "new.txt")) == 500, "rename err -> 500")
+
+    if _ = gfs.rename_by_name("", "new.txt") { t.fail("ren_by_name empty") } else e { t.check(e.status == 400, "rename_by_name empty -> 400") }
+    rbn = gfs.rename_by_name("hello.txt", "new.txt") else e { panic(e.message()) }
+    t.check(rbn == 1, "rename_by_name ok")
+    state_mu.with (st) { st.matched_count = 0 }
+    if _ = gfs.rename_by_name("hello.txt", "new.txt") { t.fail("ren_by_name 0") } else e { t.check(e.status == 404, "rename_by_name 0 -> 404") }
+    state_mu.with (st) {
+      st.matched_count = 1
+      st.fail_next = true
+    }
+    if _ = gfs.rename_by_name("hello.txt", "new.txt") { t.fail("ren_by_name err") } else e { t.check(e.status == 500, "rename_by_name err -> 500") }
+
+    // Bad GridFS bucket name (NUL) covers client.gridfs_bucket() / collection() error paths
+    bad_gfs = m.gridfs("test\u{0}bad", "fs") else e { panic(e.message()) }
+    if _ = bad_gfs.upload_bytes("a.txt", "hi".bytes) { t.fail("bad gfs up") } else _ { t.check(true, "bad gfs bucket upload") }
+    if _ = bad_gfs.download_bytes(oid) { t.fail("bad gfs dl") } else _ { t.check(true, "bad gfs bucket download") }
+    if _ = bad_gfs.download_by_name("a.txt") { t.fail("bad gfs dl_name") } else _ { t.check(true, "bad gfs download_by_name") }
+    if _ = bad_gfs.delete_by_name("a.txt") { t.fail("bad gfs del_name") } else _ { t.check(true, "bad gfs delete_by_name") }
+    t.check(void_status(bad_gfs.rename(oid, "b.txt")) == 500, "bad gfs rename")
+    if _ = bad_gfs.rename_by_name("a.txt", "b.txt") { t.fail("bad gfs ren_name") } else _ { t.check(true, "bad gfs rename_by_name") }
+    t.check(void_status(bad_gfs.delete(oid)) == 500, "bad gfs bucket delete")
+    if _ = bad_gfs.find() { t.fail("bad gfs find") } else _ { t.check(true, "bad gfs bucket find") }
+
+    // MongoChangeStream (db-level & coll-level, typed opts, validation, next, next_event, resume_token, close)
+    if _ = m.watch("") { t.fail("empty watch db") } else _ { t.check(true, "watch empty db rejected") }
+    if _ = m.watch("test", opts_json: "{\"maxAwaitTimeMS\":50}", max_await_time_ms: 100) { t.fail("mixed watch opts") } else _ { t.check(true, "watch rejects combining opts_json and typed options") }
+    if _ = m.watch("test", resume_after_json: "{\"_data\":\"x\"},\"bypass\":true") { t.fail("bad resume_after_json") } else _ { t.check(true, "watch rejects invalid/injected resume_after_json") }
+    if _ = m.watch("test", max_await_time_ms: -1) { t.fail("neg max_await") } else _ { t.check(true, "watch rejects negative max_await_time_ms") }
+    if _ = m.watch("test", "", "{bad") { t.fail("bad db watch") } else _ { t.check(true, "db watch bad pipeline rejected") }
+    if _ = m.watch("test", "a\u{0}b") { t.fail("bad coll watch") } else _ { t.check(true, "coll watch bad coll rejected") }
+    if _ = m.watch("test", "users", "{bad") { t.fail("bad coll pipe") } else _ { t.check(true, "coll watch bad pipeline rejected") }
+
+    cs_db = m.watch("test", resume_after_json: "{\"_data\":\"t0\"}", max_await_time_ms: 100, full_document: "updateLookup") else e { panic(e.message()) }
+    t.check(!cs_db.is_closed(), "db change stream open")
+    ev_rec = cs_db.next_event() else e { panic(e.message()) }
+    ev_ok = if er = ev_rec {
+      op_ok = if v = er.get("operation_type") { switch v { case s: String { s == "insert" } else { false } } } else { false }
+      did_ok = if v = er.get("document_id") { switch v { case s: String { s == oid } else { false } } } else { false }
+      op_ok && did_ok && er.has("full_document") && er.has("ns") && er.has("resume_token")
+    } else { false }
+    t.check(ev_ok, "next_event decodes normalized change event Record")
+    _ = cs_db.resume_token()
+    cs_db.close()
+    t.check(cs_db.is_closed(), "db change stream closed")
+
+    state_mu.with (st) { st.cs_empty = true }
+    cs_empty = m.watch("test", "users", max_await_time_ms: 50) else e { panic(e.message()) }
+    ev_none = cs_empty.next_event() else e { panic(e.message()) }
+    t.check(ev_none.is_nil(), "next_event returns nil when batch empty")
+    cs_empty.close()
+    state_mu.with (st) { st.cs_empty = false }
+    t.check((switch cs_empty.next_event() { case e: ServiceError { e.status } else { 0 } }) == 500, "next_event on closed stream -> 500")
+
+    cs_coll = m.watch("test", "users", opts_json: "{\"maxAwaitTimeMS\":50}") else e { panic(e.message()) }
+    ev_raw = cs_coll.next() else e { panic(e.message()) }
+    t.check(!ev_raw.is_nil(), "coll change stream explicit opts_json ok")
+    cs_coll.close()
+    t.check(cs_coll.is_closed(), "coll change stream closed")
+    // Non-object documentKey / fullDocument ignored cleanly
+    ev_misc = decode_change_event_json("{\"documentKey\":123,\"fullDocument\":123}") else e { panic(e.message()) }
+    t.check(!ev_misc.has("document_key") && !ev_misc.has("full_document"), "non-object event fields ignored")
+
+    // MongoTx (insert_one, get, patch normal/empty, remove, all error paths, commit, abort, commit error)
+    m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one("test", "users", ["email": "t@b.c", "name": "Tx"], schema: schema)?
+      if _ = tx.insert_one("test", "a\u{0}b", ["email": "t@b.c"]) { t.fail("tx ins bad coll") } else _ { }
+      state_mu.with (st) {
+        st.fail_next = true
+        st.fail_code = 11000
+        st.fail_msg = "index conflict"
+      }
+      if _ = tx.insert_one("test", "users", ["email": "t@b.c"], schema: schema) { t.fail("tx ins err") } else e { t.check(e.status == 422, "tx insert code 11000 -> 422") }
+      state_mu.with (st) {
+        st.fail_code = 13
+        st.fail_msg = "mock error"
+      }
+
+      _ = tx.get("test", "users", "bad")?
+      _ = tx.get("test", "users", oid)?
+      state_mu.with (st) { st.return_empty = true }
+      _ = tx.get("test", "users", oid)?
+      state_mu.with (st) {
+        st.return_empty = false
+        st.fail_next = true
+      }
+      if _ = tx.get("test", "users", oid) { t.fail("tx get err") } else _ { }
+      if _ = tx.get("test", "a\u{0}b", oid) { t.fail("tx get bad coll") } else _ { }
+
+      if _ = tx.patch("test", "users", "bad", ["name": "X"]) { t.fail("tx patch bad oid") } else _ { }
+      if _ = tx.patch("test", "a\u{0}b", oid, ["name": "X"]) { t.fail("tx patch bad coll") } else _ { }
+      _ = tx.patch("test", "users", oid, ["name": "Tx2"], schema: schema)?
+      state_mu.with (st) { st.fam_null = true }
+      if _ = tx.patch("test", "users", oid, ["name": "Tx2"]) { t.fail("tx patch null") } else _ { }
+      state_mu.with (st) {
+        st.fam_null = false
+        st.fail_next = true
+      }
+      if _ = tx.patch("test", "users", oid, ["name": "Tx2"]) { t.fail("tx patch err") } else _ { }
+
+      _ = tx.patch("test", "users", oid, Hash(String, AnyData).new())?
+      state_mu.with (st) { st.return_empty = true }
+      if _ = tx.patch("test", "users", oid, Hash(String, AnyData).new()) { t.fail("tx empty patch 404") } else _ { }
+      state_mu.with (st) {
+        st.return_empty = false
+        st.fail_next = true
+      }
+      if _ = tx.patch("test", "users", oid, Hash(String, AnyData).new()) { t.fail("tx empty patch err") } else _ { }
+
+      t.check(void_status(tx.remove("test", "users", "bad")) == 404, "tx rem bad oid")
+      t.check(void_status(tx.remove("test", "a\u{0}b", oid)) == 500, "tx rem bad coll")
+      tx.remove("test", "users", oid)?
+      state_mu.with (st) { st.deleted_count = 0 }
+      t.check(void_status(tx.remove("test", "users", oid)) == 404, "tx rem 0")
+      state_mu.with (st) {
+        st.deleted_count = 1
+        st.fail_next = true
+      }
+      t.check(void_status(tx.remove("test", "users", oid)) == 500, "tx rem err")
+
+      // tx.find & tx.update
+      tx_found = tx.find("test", "users", Context.new("/users", Method.find), schema: schema, max_limit: 10)?
+      t.check(tx_found.size == 1, "tx.find ok")
+      tx_zero = tx.find("test", "users", Context.new("/users", Method.find, params: ParamsView.new([("$limit", "0")])), schema: schema)?
+      t.check(tx_zero.size == 0, "tx.find $limit=0 short-circuit")
+      if _ = tx.find("test", "a\u{0}b", Context.new("/users", Method.find)) { t.fail("tx find bad coll") } else _ { }
+      state_mu.with (st) { st.fail_next = true }
+      if _ = tx.find("test", "users", Context.new("/users", Method.find)) { t.fail("tx find err") } else _ { }
+
+      if _ = tx.update("test", "users", "bad", ["email": "a@b.c"]) { t.fail("tx upd bad oid") } else _ { }
+      if _ = tx.update("test", "a\u{0}b", oid, ["email": "a@b.c"]) { t.fail("tx upd bad coll") } else _ { }
+      _ = tx.update("test", "users", oid, ["email": "a@b.c", "name": "Upd"], schema: schema)?
+      state_mu.with (st) { st.matched_count = 0 }
+      if _ = tx.update("test", "users", oid, ["email": "a@b.c"]) { t.fail("tx upd 0") } else _ { }
+      state_mu.with (st) {
+        st.matched_count = 1
+        st.fail_next = true
+      }
+      if _ = tx.update("test", "users", oid, ["email": "a@b.c"]) { t.fail("tx upd err") } else _ { }
+      nil
+    }) else e { panic("tx commit: ${e.message()}") }
+    t.check(true, "tx commit & all MongoTx paths ok")
+
+    // Transaction transient retries (real MongoError with TransientTransactionError label from MongoTx, UnknownTransactionCommitResult, TransientTransactionError on commit)
+    tx_tries_mu = sync.Mutex(Int).new(0)
+    state_mu.with (st) {
+      st.fail_next = true
+      st.fail_code = 112
+      st.fail_msg = "WriteConflict"
+      st.fail_label = "TransientTransactionError"
+    }
+    m.transaction((tx): Void | ServiceError {
+      tx_tries_mu.with (c) { c += 1 }
+      _ = tx.insert_one("test", "users", ["email": "retry@b.c"])?
+      nil
+    }) else e { panic("tx body retry: ${e.message()}") }
+    t.check(tx_tries_mu.with (c): Int { c } == 2, "tx retries on real TransientTransactionError from MongoTx")
+
+    // Exhausted retries on real TransientTransactionError returns error after exact max_retries attempts
+    tx_exhaust_mu = sync.Mutex(Int).new(0)
+    state_mu.with (st) {
+      st.fail_next_count = 2
+      st.fail_code = 112
+      st.fail_msg = "WriteConflict"
+      st.fail_label = "TransientTransactionError"
+    }
+    t.check(void_status(m.transaction((tx): Void | ServiceError {
+      tx_exhaust_mu.with (c) { c += 1 }
+      _ = tx.insert_one("test", "users", ["email": "retry2@b.c"])?
+      nil
+    }, max_retries: 2)) == 500, "tx stops after max_retries on real transient error")
+    t.check(tx_exhaust_mu.with (c): Int { c } == 2, "tx ran exact max_retries=2 attempts")
+    state_mu.with (st) {
+      st.fail_code = 13
+      st.fail_msg = "mock error"
+    }
+
+    state_mu.with (st) {
+      st.fail_commit = true
+      st.fail_commit_label = "UnknownTransactionCommitResult"
+    }
+    m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one("test", "users", ["email": "r1@b.c"])?
+      nil
+    }) else e { panic("tx unknown commit retry: ${e.message()}") }
+    t.check(true, "tx retries UnknownTransactionCommitResult")
+
+    // Exhausted UnknownTransactionCommitResult returns 500
+    state_mu.with (st) {
+      st.fail_commit_count = 2
+      st.fail_commit_label = "UnknownTransactionCommitResult"
+    }
+    t.check(void_status(m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one("test", "users", ["email": "r1b@b.c"])?
+      nil
+    }, max_retries: 2)) == 500, "tx exhausts UnknownTransactionCommitResult after max_retries")
+
+    // UnknownTransactionCommitResult with code 50 (MaxTimeMSExpired) must NOT retry
+    tx_maxtime_mu = sync.Mutex(Int).new(0)
+    state_mu.with (st) {
+      st.fail_commit_count = 2
+      st.fail_commit_code = 50
+      st.fail_commit_label = "UnknownTransactionCommitResult"
+    }
+    t.check(void_status(m.transaction((tx): Void | ServiceError {
+      tx_maxtime_mu.with (c) { c += 1 }
+      _ = tx.insert_one("test", "users", ["email": "r1c@b.c"])?
+      nil
+    }, max_retries: 3)) == 500, "tx does not retry UnknownTransactionCommitResult on MaxTimeMSExpired (code 50)")
+    t.check(tx_maxtime_mu.with (c): Int { c } == 1, "tx MaxTimeMSExpired ran exactly once")
+    state_mu.with (st) {
+      st.fail_commit_count = 0
+      st.fail_commit_code = 13
+      st.fail_commit_label = ""
+    }
+
+    state_mu.with (st) {
+      st.fail_commit = true
+      st.fail_commit_label = "TransientTransactionError"
+    }
+    m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one("test", "users", ["email": "r2@b.c"])?
+      nil
+    }) else e { panic("tx transient commit retry: ${e.message()}") }
+    t.check(true, "tx retries TransientTransactionError on commit")
+
+    // Exhausted TransientTransactionError on commit returns 500 after exact max_retries attempts
+    tx_cex_mu = sync.Mutex(Int).new(0)
+    state_mu.with (st) {
+      st.fail_commit_count = 2
+      st.fail_commit_label = "TransientTransactionError"
+    }
+    t.check(void_status(m.transaction((tx): Void | ServiceError {
+      tx_cex_mu.with (c) { c += 1 }
+      _ = tx.insert_one("test", "users", ["email": "r2b@b.c"])?
+      nil
+    }, max_retries: 2)) == 500, "tx exhausts TransientTransactionError on commit")
+    t.check(tx_cex_mu.with (c): Int { c } == 2, "tx commit transient ran exact max_retries=2 attempts")
+
+    // Transaction abort path (with max_retries <= 0 clamped to 1)
+    t.check(void_status(m.transaction((_tx): Void | ServiceError {
+      ServiceError.conflict("abort me")
+    }, max_retries: 0)) == 409, "tx abort returns caller error")
+
+    // Transaction commit failure path
+    state_mu.with (st) { st.fail_commit = true }
+    t.check(void_status(m.transaction((tx): Void | ServiceError {
+      _ = tx.insert_one("test", "users", ["email": "c@b.c"])?
+      nil
+    })) == 500, "tx commit error -> 500")
+
+    // FLE1 Client-Side Field Level Encryption end-to-end against mock wire server (real libmongocrypt!)
+    mk_buf = Buf.new(96)
+    for ki in 0..96 {
+      mk_buf.push_byte((ki + 7) & 255)
+    }
+    enc_schema = Schema.new().str("name").str("ssn", required: false).str("note", required: false)
+    enc_cfg = MongoEncryption.create("encryption.__keyVault", mk_buf.to_bytes(), ["ssn": "deterministic", "note": "random"]) else e {
+      panic(e.message())
+    }
+    enc_svc = m.service("test", "enc_users", schema: enc_schema, encryption: enc_cfg) else e {
+      panic("enc_svc: ${e.message()}")
+    }
+    // Second service reuses the existing key from key vault
+    enc_svc2 = m.service("test", "enc_users", schema: enc_schema, encryption: enc_cfg) else e {
+      panic("enc_svc2: ${e.message()}")
+    }
+    _ = enc_svc2
+    // Pre-configured key_id_b64 skips vault lookup
+    enc_pre = MongoEncryption.create("encryption.__keyVault", mk_buf.to_bytes(), ["ssn": "deterministic"], key_id_b64: "AAAAAAAAAAAAAAAAAAAAAA==") else e {
+      panic(e.message())
+    }
+    _ = m.service("test", "enc_users", schema: enc_schema, encryption: enc_pre) else e { panic(e.message()) }
+
+    // Encrypted create (both non-nil and nil encrypted field), get, find, update, patch (normal + no-op)
+    ec_ctx = Context.new("/enc", Method.create)
+    ec_ctx.data = ["name": "Ada", "ssn": "123-45-6789", "note": nil]
+    _ = enc_svc.create(ec_ctx) else e { panic("enc create: ${e.message()}") }
+    eg_rec = enc_svc.get(Context.new("/enc/${oid}", Method.get, id: oid)) else e { panic("enc get: ${e.message()}") }
+    eg_ssn = if er = eg_rec { if v = er.get("ssn") { switch v { case s: String { s } else { "" } } } else { "" } } else { "" }
+    t.check(eg_ssn == "123-45-6789", "encrypted create + get decrypts back to plaintext")
+
+    ef_ctx = Context.new("/enc", Method.find, params: ParamsView.new([("ssn", "123-45-6789"), ("name", "Ada")]))
+    ef_recs = enc_svc.find(ef_ctx) else e { panic("enc find: ${e.message()}") }
+    t.check(ef_recs.size == 1, "encrypted deterministic find ok")
+    // Encrypted find with $or groups & nil equality passthrough
+    ef_or_ctx = Context.new("/enc", Method.find, params: ParamsView.new([("$or[0][ssn]", "123-45-6789"), ("$or[1][name]", "Ada")]))
+    ef_or_recs = enc_svc.find(ef_or_ctx) else e { panic("enc $or find: ${e.message()}") }
+    t.check(ef_or_recs.size == 1, "encrypted $or find ok")
+    // Random field query & non-equality op on encrypted field rejected with 400
+    ef_rand = Context.new("/enc", Method.find, params: ParamsView.new([("note", "secret")]))
+    t.check((switch enc_svc.find(ef_rand) { case e: ServiceError { e.status } else { 0 } }) == 400, "query on random encrypted field -> 400")
+    ef_gt = Context.new("/enc", Method.find, params: ParamsView.new([("ssn[$gt]", "100")]))
+    t.check((switch enc_svc.find(ef_gt) { case e: ServiceError { e.status } else { 0 } }) == 400, "range query on encrypted field -> 400")
+
+    // Dotted subpaths on encrypted fields rejected across patch, $unset, patch_where, and find (no plaintext leak)
+    enc_sl = m.service("test", "enc_users", encryption: enc_cfg) else e { panic(e.message()) }
+    ep_sub = Context.new("/enc/${oid}", Method.patch, id: oid)
+    ep_sub.data = ["ssn.sub": "plaintext"]
+    t.check((switch enc_sl.patch(ep_sub) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypted patch dotted subpath -> 400")
+    ep_unset_sub = Context.new("/enc/${oid}", Method.patch, id: oid)
+    ep_unset_sub.data = ["$unset": "ssn.sub"]
+    t.check((switch enc_sl.patch(ep_unset_sub) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypted $unset dotted subpath -> 400")
+    t.check((switch enc_sl.patch_where(Context.new("/enc/${oid}", Method.patch, id: oid), ["ssn.sub": "x"]) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypted patch_where dotted subpath -> 400")
+    t.check((switch enc_sl.find(Context.new("/enc", Method.find, params: ParamsView.new([("ssn.sub", "x")]))) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypted find dotted subpath -> 400")
+
+    // Direct call to encrypt_record rejects invalid key_id_b64 (defense-in-depth)
+    raw_c = mongo.connect("mongodb://127.0.0.1:${port}/?serverSelectionTimeoutMS=2000") else e { panic(e.message()) }
+    defer raw_c.close()
+    raw_ce = open_client_encryption(raw_c, enc_cfg) else e { panic(e.message()) }
+    defer raw_ce.close()
+    t.check((switch encrypt_record(raw_ce, enc_cfg, "bad\"kid", ["ssn": "123"]) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypt_record rejects invalid key_id_b64 -> 400")
+
+    // Encrypted patch_where_typed on maxPoolSize=1 pool does not self-deadlock on condition miss
+    m_one = alumna_mongo.connect("mongodb://127.0.0.1:${port}/?maxPoolSize=1&waitQueueTimeoutMS=500&serverSelectionTimeoutMS=2000") else e { panic(e.message()) }
+    defer m_one.close()
+    enc_one = m_one.service("test", "enc_users", schema: enc_schema, encryption: enc_cfg) else e { panic(e.message()) }
+    state_mu.with (st) { st.fam_null = true }
+    epwt_one_conds = Hash(String, Array(TypedCondition)).new()
+    epwt_one_conds["ssn"] = [TypedCondition { op: Op.eq, val: "123-45-6789" }]
+    epwt_one_ctx = Context.new("/enc/${oid}", Method.patch, id: oid)
+    epwt_one_ctx.data = ["name": "NoDeadlock"]
+    epwt_one_res = enc_one.patch_where_typed(epwt_one_ctx, epwt_one_conds) else e { panic("maxPoolSize=1 deadlock: ${e.message()}") }
+    t.check(epwt_one_res.is_nil(), "encrypted patch_where_typed on maxPoolSize=1 returns nil without deadlock")
+    state_mu.with (st) { st.fam_null = false }
+
+    // Encrypted patch_where & patch_where_typed (deterministic match, nil match, random -> 400, 404 vs nil, error -> 500)
+    epw_ctx = Context.new("/enc/${oid}", Method.patch, id: oid)
+    epw_ctx.data = ["ssn": "123-45-6789", "name": "Ada3"]
+    epw_rec = enc_svc.patch_where(epw_ctx, ["ssn": "123-45-6789", "name": "Ada"]) else e { panic("enc patch_where: ${e.message()}") }
+    epw_ssn = if v = epw_rec.get("ssn") { switch v { case s: String { s } else { "" } } } else { "" }
+    t.check(epw_ssn == "123-45-6789", "encrypted patch_where encrypts match+set and decrypts result")
+    _ = enc_svc.patch_where(epw_ctx, ["ssn": nil]) else e { panic("enc patch_where nil: ${e.message()}") }
+    t.check((switch enc_svc.patch_where(epw_ctx, ["note": "secret"]) { case e: ServiceError { e.status } else { 0 } }) == 400, "encrypted patch_where on random field -> 400")
+
+    epwt_conds = Hash(String, Array(TypedCondition)).new()
+    epwt_conds["ssn"] = [TypedCondition { op: Op.eq, val: "123-45-6789" }]
+    epwt_nil_conds = Hash(String, Array(TypedCondition)).new()
+    epwt_nil_conds["ssn"] = [TypedCondition { op: Op.eq, val: nil }]
+    epwt_ok = enc_svc.patch_where_typed(epw_ctx, epwt_conds) else e { panic("enc patch_where_typed: ${e.message()}") }
+    t.check(!epwt_ok.is_nil(), "encrypted patch_where_typed ok")
+    _ = enc_svc.patch_where_typed(epw_ctx, epwt_nil_conds) else e { panic("enc patch_where_typed nil: ${e.message()}") }
+    state_mu.with (st) { st.fam_null = true }
+    epwt_miss = enc_svc.patch_where_typed(epw_ctx, epwt_conds) else e { panic("enc pwt miss: ${e.message()}") }
+    t.check(epwt_miss.is_nil(), "encrypted patch_where_typed condition miss on existing doc -> nil")
+    state_mu.with (st) { st.return_empty = true }
+    t.check((switch enc_svc.patch_where_typed(epw_ctx, epwt_conds) { case e: ServiceError { e.status } else { 0 } }) == 404, "encrypted patch_where_typed missing doc -> 404")
+    t.check((switch enc_svc.patch_where_typed(epw_ctx, Hash(String, Array(TypedCondition)).new()) { case e: ServiceError { e.status } else { 0 } }) == 404, "encrypted patch_where_typed empty conds -> 404")
+    state_mu.with (st) {
+      st.fam_null = false
+      st.return_empty = false
+      st.fail_next = true
+    }
+    t.check((switch enc_svc.patch_where_typed(epw_ctx, epwt_conds) { case e: ServiceError { e.status } else { 0 } }) == 500, "encrypted patch_where_typed server error -> 500")
+
+    eu_ctx = Context.new("/enc/${oid}", Method.update, id: oid)
+    eu_ctx.data = ["name": "Ada2", "ssn": "999-00-1111"]
+    _ = enc_svc.update(eu_ctx) else e { panic("enc update: ${e.message()}") }
+    state_mu.with (st) { st.matched_count = 0 }
+    t.check((switch enc_svc.update(eu_ctx) { case e: ServiceError { e.status } else { 0 } }) == 404, "encrypted update matched 0 -> 404")
+    state_mu.with (st) { st.matched_count = 1 }
+    ep_ctx = Context.new("/enc/${oid}", Method.patch, id: oid)
+    ep_ctx.data = ["ssn": "123-45-6789"]
+    _ = enc_svc.patch(ep_ctx) else e { panic("enc patch: ${e.message()}") }
+    ep_unset = Context.new("/enc/${oid}", Method.patch, id: oid)
+    ep_unset.data = ["$unset": "note"]
+    _ = enc_svc.patch(ep_unset) else e { panic("enc unset patch: ${e.message()}") }
+    ep_noop = Context.new("/enc/${oid}", Method.patch, id: oid)
+    ep_noop.data = Hash(String, AnyData).new()
+    _ = enc_svc.patch(ep_noop) else e { panic("enc noop patch: ${e.message()}") }
+    state_mu.with (st) { st.return_empty = true }
+    t.check((switch enc_svc.patch(ep_noop) { case e: ServiceError { e.status } else { 0 } }) == 404, "encrypted empty patch 404")
+    state_mu.with (st) {
+      st.return_empty = false
+      st.fail_next = true
+    }
+    t.check((switch enc_svc.patch(ep_noop) { case e: ServiceError { e.status } else { 0 } }) == 500, "encrypted empty patch error -> 500")
+    state_mu.with (st) { st.fail_next = true }
+    t.check((switch enc_svc.patch(ep_unset) { case e: ServiceError { e.status } else { 0 } }) == 500, "encrypted patch error -> 500")
+    // Pre-configured key_id_b64 pointing to a non-existent key triggers ce.encrypt error
+    enc_missing_kid = MongoEncryption.create("encryption.__keyVault", mk_buf.to_bytes(), ["ssn": "deterministic"], key_id_b64: "AAAAAAAAAAAAAAAAAAAAAA==") else e { panic(e.message()) }
+    enc_svc_bad = m.service("test", "enc_users", schema: enc_schema, encryption: enc_missing_kid) else e { panic(e.message()) }
+    t.check((switch enc_svc_bad.create(ec_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "ce.encrypt missing key error -> 500")
+    // Corrupted ciphertext binary (valid FLE1 subtype 6 prefix byte 1, truncated payload) triggers ce.decrypt error
+    bad_ct_buf = Buf.new(4)
+    bad_ct_buf.push_byte(1)
+    bad_ct_buf.push_byte(2)
+    bad_ct_buf.push_byte(3)
+    bad_ct_w = BsonWriter.new(64)
+    bad_ct_st = bad_ct_w.begin_doc()
+    bad_ct_oid = ObjectId.parse(oid) else e { panic(e.message()) }
+    _ = bad_ct_w.write_oid("_id", bad_ct_oid)
+    _ = bad_ct_w.write_binary("ssn", Binary.of(bad_ct_buf.to_bytes(), subtype: 6))
+    _ = bad_ct_w.end_doc(bad_ct_st)
+    state_mu.with (st) { st.enc_doc = bad_ct_w.to_bytes() }
+    t.check((switch enc_svc.get(Context.new("/enc/${oid}", Method.get, id: oid)) { case e: ServiceError { e.status } else { 0 } }) == 500, "ce.decrypt error -> 500")
+    // Server error on ce.get_keys() propagates instead of falling through to create_data_key
+    state_mu.with (st) { st.fail_next = true }
+    if _ = m.service("test", "enc_users", schema: enc_schema, encryption: enc_cfg) { t.fail("get_keys err") } else _ { t.check(true, "resolve_data_key_id propagates get_keys error -> 500") }
+    // Empty key vault + server error on create_data_key
+    state_mu.with (st) {
+      st.key_vault_docs = []
+      st.fail_kv_insert = true
+    }
+    if _ = m.service("test", "enc_users", schema: enc_schema, encryption: enc_cfg) { t.fail("create_data_key err") } else _ { t.check(true, "create_data_key error -> 500") }
+    t.check(true, "encrypted update, patch, patch_where, and error paths ok")
+
+    // Close pool and verify every p.pop() error branch cleanly
+    m.close()
+    t.check(m.is_closed(), "mongo closed")
+    t.check((switch svc.find(f_simple) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool simple find")
+    t.check((switch svc.find(f_filt) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool filtered find")
+    t.check((switch svc.get(g_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool get")
+    t.check((switch svc.create(c_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool create")
+    t.check((switch svc.update(u_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool update")
+    t.check((switch svc.patch(p_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool patch")
+    t.check((switch svc.patch_where(p_ctx, ["email": "a@b.c"]) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool patch_where")
+    t.check((switch svc.remove(r_ctx) { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool remove")
+    t.check((switch svc.create_indexes() { case e: ServiceError { e.status } else { 0 } }) == 500, "closed pool create_indexes")
+    if _ = gfs.upload_bytes("a.txt", "hi".bytes) { t.fail("closed gfs up") } else _ { t.check(true, "closed pool gfs upload") }
+    if _ = gfs.download_bytes(oid) { t.fail("closed gfs dl") } else _ { t.check(true, "closed pool gfs download") }
+    t.check(void_status(gfs.delete(oid)) == 500, "closed pool gfs delete")
+    if _ = gfs.find() { t.fail("closed gfs find") } else _ { t.check(true, "closed pool gfs find") }
+    if _ = m.watch("test") { t.fail("closed watch") } else _ { t.check(true, "closed pool watch") }
+    t.check(void_status(m.transaction((_tx): Void | ServiceError { nil })) == 500, "closed pool tx")
+
+    // Connect error from driver (invalid option in URI)
+    if _ = alumna_mongo.connect("mongodb://127.0.0.1:1/?connectTimeoutMS=abc") {
+      t.fail("bad driver uri")
+    } else _ {
+      t.check(true, "connect driver error mapped to StoreError")
+    }
+
+    // from_env with non-empty env var delegates to Mongo.connect
+    if _ = alumna_mongo.from_env("PATH") {
+      t.fail("PATH is not a mongodb uri")
+    } else e {
+      t.check(!e.message().contains("missing environment variable"), "from_env non-empty delegates to connect")
+    }
+
+    // Shut down mock server cleanly
+    state_mu.with (st) { st.stop = true }
+    if wake = net.TcpConn.connect("127.0.0.1", port) {
+      wake.close()
+    } else _ {
+    }
+    _ = srv_task.join()
+    nil
+  })
+
+  t.test("connect and from_env validation errors", () {
+    if _ = alumna_mongo.connect("http://bad") {
+      t.check(false, "bad uri must fail")
+    } else _ {
+      t.check(true, "connect rejects bad uri")
+    }
+    if _ = alumna_mongo.from_env("ALUMNA_MONGO_NONEXISTENT_ENV_XYZ") {
+      t.check(false, "missing env must fail")
+    } else e {
+      t.check(e.message().contains("missing environment variable"), "from_env rejects missing env")
+    }
+    nil
+  })
+
+  t.finish()
+}

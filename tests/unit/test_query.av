@@ -1,0 +1,326 @@
+// Bottom-up offline unit tests for alumna_mongo.query.
+
+import alumna.error { ServiceError }
+import alumna.query { Op, Query, TypedCondition }
+import alumna.schema { FieldType, Schema }
+import alumna.types { AnyData, Record }
+import alumna_mongo.query {
+  build_filter_json,
+  build_find_opts_json,
+  build_query_filter_json,
+  effective_limit,
+  extract_unset_paths,
+  is_safe_field_path,
+  prepare_indexes,
+  validate_match_keys,
+  validate_patch_keys,
+  validate_update_keys
+}
+import std.testing
+
+fn is_ok_svc(r: Void | ServiceError): Bool {
+  switch r {
+    case ServiceError { false }
+    else { true }
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  user_schema = Schema.new()
+    .str("email", unique: true, partial: true)
+    .str("name", indexed: true)
+    .int("age", required: false)
+    .bool("active", required: false)
+    .hash("profile", sub: Schema.new().str("bio", required: false), required: false)
+    .index(["name", "age"], unique: true)
+
+  t.test("build_filter_json translates operators, id -> _id ObjectId, and rejects unknown fields", () {
+    oid = "507f1f77bcf86cd799439011"
+    q = Query.parse([
+      ("id", oid),
+      ("age[$gte]", "18"),
+      ("age[$lt]", "65"),
+      ("name[$in]", "Alice,Bob"),
+      ("active[$ne]", "false")
+    ])
+    typed = q.typed_filters(user_schema) else e { panic(e.message()) }
+    fjson = build_filter_json(typed, user_schema) else e { panic(e.message()) }
+    t.check(fjson.contains("\"_id\":{\"$oid\":\"${oid}\"}") && !fjson.contains("\"$eq\""), "id mapped to _id $oid")
+    t.check(fjson.contains("{\"$gte\":{\"$numberLong\":\"18\"},\"$lt\":{\"$numberLong\":\"65\"}}"), "range ops encoded")
+    t.check(fjson.contains("\"$in\":[\"Alice\",\"Bob\"]"), "$in array encoded")
+    t.check(fjson.contains("\"$ne\":false"), "$ne bool encoded")
+
+    // $in on id converts valid oids and keeps non-oids as strings; non-string items encoded via write_extjson_any
+    q_ids = Query.parse([("id[$in]", "${oid},not-an-oid")])
+    t_ids = q_ids.typed_filters(user_schema) else e { panic(e.message()) }
+    f_ids = build_filter_json(t_ids, user_schema) else e { panic(e.message()) }
+    t.check(f_ids == "{\"_id\":{\"$in\":[{\"$oid\":\"${oid}\"},\"not-an-oid\"]}}", "id $in handles mixed oid/non-oid")
+
+    // id with non-oid string, id with non-string value, empty conds skipped, non-string $contains & $regex, $regex NUL
+    mix_arr: Array(AnyData) = [oid, 42]
+    t_custom = Hash(String, Array(TypedCondition)).new()
+    t_custom["id"] = [TypedCondition { op: Op.in_op, val: mix_arr }, TypedCondition { op: Op.ne, val: 99 }]
+    t_custom["name"] = []
+    t_custom["age"] = [TypedCondition { op: Op.contains_op, val: 7 }, TypedCondition { op: Op.regex_op, val: 8 }]
+    f_custom = build_filter_json(t_custom, nil) else e { panic(e.message()) }
+    t.check(f_custom.contains("\"$numberLong\":\"42\"") && f_custom.contains("\"$eq\":{\"$numberLong\":\"7\"}"), "custom typed conditions encoded")
+
+    // id = non-oid string + $or without base filter
+    q_id_str = Query.parse([("id", "not-an-oid")])
+    f_id_str = build_query_filter_json(q_id_str, user_schema) else e { panic(e.message()) }
+    t.check(f_id_str == "{\"_id\":\"not-an-oid\"}", "non-oid id encoded as plain string")
+    q_or_only = Query.parse([("$or[0][name]", "Ada"), ("$or[1][age]", "30")])
+    f_or_only = build_query_filter_json(q_or_only, user_schema) else e { panic(e.message()) }
+    t.check(f_or_only == "{\"$or\":[{\"name\":\"Ada\"},{\"age\":{\"$numberLong\":\"30\"}}]}", "$or without base filter")
+    q_re_nul = Query.parse([("name[$regex]", "a\u{0}b")])
+    if _ = build_query_filter_json(q_re_nul, user_schema) { t.check(false, "$regex NUL must fail") } else _ { t.check(true, "$regex NUL rejected") }
+    // Duplicate $contains on non-string triggers $and + mongo_op_name non-string branch
+    t_dup_c = Hash(String, Array(TypedCondition)).new()
+    t_dup_c["age"] = [TypedCondition { op: Op.contains_op, val: 1 }, TypedCondition { op: Op.contains_op, val: 2 }]
+    f_dup_c = build_filter_json(t_dup_c, user_schema) else e { panic(e.message()) }
+    t.check(f_dup_c.starts_with("{\"$and\":["), "duplicate non-string $contains wrapped in $and")
+
+    // Single Op.eq with a Hash value MUST be wrapped in {"$eq": ...} to prevent operator injection
+    inj_hash: Record = ["$ne": "archived"]
+    t_inj = Hash(String, Array(TypedCondition)).new()
+    t_inj["profile"] = [TypedCondition { op: Op.eq, val: inj_hash }]
+    f_inj = build_filter_json(t_inj, user_schema) else e { panic(e.message()) }
+    t.check(f_inj == "{\"profile\":{\"$eq\":{\"$ne\":\"archived\"}}}", "Op.eq with Hash wrapped in $eq")
+
+    // $regex length cap (1024 ok, 1025 rejected)
+    re_buf = Buf.new(1025)
+    for _i in 0..1024 {
+      re_buf.push_byte(97)
+    }
+    re_1024 = re_buf.to_s()
+    re_buf.push_byte(97)
+    re_1025 = re_buf.to_s()
+    t_re_ok = Hash(String, Array(TypedCondition)).new()
+    t_re_ok["name"] = [TypedCondition { op: Op.regex_op, val: re_1024 }]
+    _ = build_filter_json(t_re_ok, user_schema) else e { panic("1024-byte regex should pass: ${e.message()}") }
+    t.check(true, "1024-byte $regex accepted")
+    t_re_big = Hash(String, Array(TypedCondition)).new()
+    t_re_big["name"] = [TypedCondition { op: Op.regex_op, val: re_1025 }]
+    if _ = build_filter_json(t_re_big, user_schema) { t.check(false, "1025-byte $regex") } else e { t.check(e.status == 400, "1025-byte $regex rejected") }
+
+    // Empty filter
+    q_empty = Query.parse([])
+    t_empty = q_empty.typed_filters(user_schema) else e { panic(e.message()) }
+    empty_f = build_filter_json(t_empty, user_schema) else e { panic(e.message()) }
+    t.check(empty_f == "{}", "empty filter -> {}")
+
+    // Duplicate operators on the same field emit $and instead of duplicate JSON keys
+    q_dup = Query.parse([("age[$ne]", "10"), ("age[$ne]", "20")])
+    t_dup = q_dup.typed_filters(user_schema) else e { panic(e.message()) }
+    f_dup = build_filter_json(t_dup, user_schema) else e { panic(e.message()) }
+    t.check(f_dup.contains("\"$and\":[") && f_dup.contains("{\"age\":{\"$ne\":{\"$numberLong\":\"10\"}}}") && f_dup.contains("{\"age\":{\"$ne\":{\"$numberLong\":\"20\"}}}"), "duplicate ops emit $and")
+
+    // Schemaless path validation rejects $, empty, .., leading/trailing dots, .$
+    t.check(!is_safe_field_path("", true) && !is_safe_field_path("$meta", true) && !is_safe_field_path("a.$", true) && !is_safe_field_path("a..b", true) && !is_safe_field_path(".a", true) && !is_safe_field_path("a.", true), "unsafe field paths rejected")
+    if _ = build_find_opts_json(Query.parse([("$sort", "$natural:1")]), nil) {
+      t.check(false, "schemaless $sort $natural must fail")
+    } else _ {
+      t.check(true, "schemaless $sort $natural rejected")
+    }
+    if _ = validate_patch_keys(["items.$.name": "x"], nil) {
+      t.check(false, "schemaless .$ patch must fail")
+    } else _ {
+      t.check(true, "schemaless .$ patch rejected")
+    }
+
+    // Unknown field rejected when schema is present
+    q_bad = Query.parse([("ghost", "1")])
+    t_bad = q_bad.typed_filters(user_schema) else e { panic(e.message()) }
+    if _ = build_filter_json(t_bad, user_schema) {
+      t.check(false, "unknown field must fail")
+    } else _ {
+      t.check(true, "unknown query field rejected")
+    }
+    nil
+  })
+
+  t.test("build_find_opts_json handles sort, select (inc & exc), skip, limit clamp, sessionId", () {
+    q = Query.parse([
+      ("$sort", "age:-1,id:1"),
+      ("$select", "name,age"),
+      ("$skip", "10"),
+      ("$limit", "500")
+    ])
+    opts = build_find_opts_json(q, user_schema, 100, 42) else e { panic(e.message()) }
+    t.check(opts.contains("\"sort\":{\"age\":-1,\"_id\":1}"), "sort encoded with id->_id")
+    t.check(opts.contains("\"projection\":{\"_id\":1,\"name\":1,\"age\":1}"), "inclusion projection keeps _id")
+    t.check(opts.contains("\"skip\":10"), "skip encoded")
+    t.check(opts.contains("\"limit\":100"), "limit clamped to max_limit")
+    t.check(opts.contains("\"$sessionId\":42"), "sessionId attached")
+
+    // Exclusion projection
+    q_exc = Query.parse([("$select", "-age,-active")])
+    opts_exc = build_find_opts_json(q_exc, user_schema) else e { panic(e.message()) }
+    t.check(opts_exc.contains("\"projection\":{\"age\":0,\"active\":0}"), "exclusion projection encoded")
+
+    // Mixed inclusion & exclusion rejected
+    q_mix = Query.parse([("$select", "name,-age")])
+    if _ = build_find_opts_json(q_mix, user_schema) {
+      t.check(false, "mixed select must fail")
+    } else _ {
+      t.check(true, "mixed inclusion/exclusion rejected")
+    }
+
+    // Unknown sort / select rejected
+    if _ = build_find_opts_json(Query.parse([("$sort", "nope:1")]), user_schema) {
+      t.check(false, "unknown sort must fail")
+    } else _ {
+      t.check(true, "unknown sort rejected")
+    }
+    if _ = build_find_opts_json(Query.parse([("$select", "nope")]), user_schema) {
+      t.check(false, "unknown select must fail")
+    } else _ {
+      t.check(true, "unknown select rejected")
+    }
+
+    // Inclusion with id skipped; exclusion with -id skipped; empty exclusion "-" rejected
+    opts_id_inc = build_find_opts_json(Query.parse([("$select", "id,name")]), user_schema) else e { panic(e.message()) }
+    t.check(opts_id_inc.contains("\"_id\":1,\"name\":1"), "inclusion skips duplicate id")
+    opts_id_exc = build_find_opts_json(Query.parse([("$select", "-id,-age")]), user_schema) else e { panic(e.message()) }
+    t.check(opts_id_exc.contains("\"projection\":{\"age\":0}"), "exclusion skips -id")
+    if _ = build_find_opts_json(Query.parse([("$select", "-")]), user_schema) {
+      t.check(false, "empty - select must fail")
+    } else _ {
+      t.check(true, "empty - select rejected")
+    }
+
+    // Standalone skip, limit, sessionId (first == true branches)
+    o_skip = build_find_opts_json(Query.parse([("$skip", "5")]), user_schema) else e { panic(e.message()) }
+    t.check(o_skip == "{\"skip\":5}", "standalone skip")
+    o_lim = build_find_opts_json(Query.parse([("$limit", "10")]), user_schema, 100) else e { panic(e.message()) }
+    t.check(o_lim == "{\"limit\":10}", "limit <= max_limit")
+    o_sid = build_find_opts_json(Query.parse([]), user_schema, nil, 9) else e { panic(e.message()) }
+    t.check(o_sid == "{\"$sessionId\":9}", "standalone sessionId")
+
+    // $regex / $contains queries attach maxTimeMS defense-in-depth (both top-level and inside $or); non-regex omits it
+    o_plain = build_find_opts_json(Query.parse([("name", "Ada"), ("$or[0][age]", "1")]), user_schema) else e { panic(e.message()) }
+    t.check(o_plain == "{}", "non-regex query omits maxTimeMS")
+    o_re1 = build_find_opts_json(Query.parse([("name[$regex]", "^a")]), user_schema) else e { panic(e.message()) }
+    t.check(o_re1 == "{\"maxTimeMS\":5000}", "standalone $regex attaches maxTimeMS")
+    o_re1b = build_find_opts_json(Query.parse([("name[$contains]", "a")]), user_schema) else e { panic(e.message()) }
+    t.check(o_re1b == "{\"maxTimeMS\":5000}", "standalone $contains attaches maxTimeMS")
+    o_re2 = build_find_opts_json(Query.parse([("$or[0][name][$contains]", "x"), ("$limit", "5")]), user_schema, nil, 3) else e { panic(e.message()) }
+    t.check(o_re2 == "{\"limit\":5,\"$sessionId\":3,\"maxTimeMS\":5000}", "$or $contains attaches maxTimeMS after sessionId")
+    o_re3 = build_find_opts_json(Query.parse([("$or[0][name][$regex]", "^x")]), user_schema) else e { panic(e.message()) }
+    t.check(o_re3 == "{\"maxTimeMS\":5000}", "$or $regex attaches maxTimeMS")
+
+    // effective_limit: negative max_limit, zero max_limit, limit <= max_limit, nil max_limit, default max_limit
+    t.check((effective_limit(Query.parse([("$limit", "5")]), -1) ?? 0) == 5, "negative max_limit ignored")
+    t.check((effective_limit(Query.parse([("$limit", "5")]), 0) ?? -1) == 0, "zero max_limit clamps to 0")
+    t.check((effective_limit(Query.parse([("$limit", "5")]), 50) ?? 0) == 5, "limit <= max_limit kept")
+    t.check((effective_limit(Query.parse([]), 50) ?? 0) == 50, "missing limit uses max_limit")
+    nil
+  })
+
+  t.test("prepare_indexes plans unique, partial, indexed, and compound indexes", () {
+    plan = prepare_indexes("users", user_schema) else e { panic(e.message()) }
+    t.check(plan.specs.size == 3, "3 indexes planned (email uniq partial, name idx, name_age compound uniq)")
+    t.check(plan.specs[0].name == "uniq_users_email" && plan.specs[0].opts_json.contains("\"partialFilterExpression\":{\"email\":{\"$type\":\"string\"}}"), "partial unique index")
+    t.check(plan.specs[1].name == "uniq_users_name_age" && plan.specs[1].details_key == "name_age", "compound unique index")
+    t.check(plan.specs[2].name == "idx_users_name" && plan.specs[2].opts_json.contains("\"unique\":false"), "non-unique index")
+
+    // Partial indexes across int, bool, time, bytes + non-unique compound index + id-only indexes skipped
+    typed_schema = Schema.new()
+      .int("code", unique: true, partial: true)
+      .bool("flag")
+      .time("ts")
+      .bytes("raw")
+      .str("id", unique: true, indexed: true)
+      .str("a")
+      .str("b")
+      .index(["flag"], unique: true, partial: true)
+      .index(["ts"], unique: true, partial: true)
+      .index(["raw"], unique: true, partial: true)
+      .index(["id"], unique: true)
+      .index(["id"], unique: false)
+      .index(["a", "b"], unique: true, partial: true)
+      .index(["a"], unique: false)
+      .index(["b", "a"], unique: false)
+    tplan = prepare_indexes("c09AZ_az-1", typed_schema) else e { panic(e.message()) }
+    t.check(tplan.specs.size == 7, "all partial BSON types + compound partial + non-unique planned, id-only skipped")
+    t.check(tplan.specs[0].name == "uniq_c09AZ_az_1_code", "append_safe_ident preserves 0,9,A,Z,_,a,z and replaces -")
+    t.check(tplan.specs[5].details_key == "a" && tplan.specs[6].details_key == "b_a", "non-unique single & compound details_key")
+
+    // Colliding index names (["a_b"], ["a", "b"], ["a-b"]) are disambiguated with deterministic suffix
+    col_schema = Schema.new().str("a_b", unique: true).str("a-b", unique: true).str("a").str("b").index(["a", "b"], unique: true)
+    col_plan = prepare_indexes("items", col_schema) else e { panic(e.message()) }
+    t.check(col_plan.specs.size == 3 && col_plan.specs[0].name == "uniq_items_a_b" && col_plan.specs[1].name == "uniq_items_a_b_2" && col_plan.specs[2].name == "uniq_items_a_b_3", "colliding index names disambiguated")
+
+    // Partial index on field not on schema fails cleanly
+    missing_partial = Schema.new().str("a").index(["ghost"], unique: true, partial: true)
+    if _ = prepare_indexes("items", missing_partial) {
+      t.check(false, "partial index on missing field must fail")
+    } else _ {
+      t.check(true, "partial index on missing field rejected")
+    }
+
+    // Partial index on unsupported float type fails cleanly
+    bad_schema = Schema.new().float("score", unique: true, partial: true)
+    if _ = prepare_indexes("items", bad_schema) {
+      t.check(false, "partial float index must fail")
+    } else _ {
+      t.check(true, "partial float index rejected")
+    }
+
+    // Unique index in sc.indexes supersedes indexed: true on the same field
+    dup_idx_schema = Schema.new().str("slug", indexed: true).index(["slug"], unique: true)
+    dup_plan = prepare_indexes("posts", dup_idx_schema) else e { panic(e.message()) }
+    t.check(dup_plan.specs.size == 1 && dup_plan.specs[0].name == "uniq_posts_slug", "unique index supersedes indexed: true")
+
+    // No schema -> empty plan
+    empty_plan = prepare_indexes("items", nil) else e { panic(e.message()) }
+    t.check(empty_plan.specs.size == 0, "nil schema -> 0 indexes")
+    nil
+  })
+
+  t.test("update, patch, unset, and patch_where key validators", () {
+    // update rejects dotted and $ keys
+    t.check(!is_ok_svc(validate_update_keys(["a.b": 1])), "dotted update rejected")
+    t.check(!is_ok_svc(validate_update_keys(["$set": 1])), "$ update rejected")
+    t.check(is_ok_svc(validate_update_keys(["id": "x", "name": "ok"])), "valid update ok")
+
+    // extract_unset_paths supports String, Hash, and Array, blocks required fields & id
+    u0 = extract_unset_paths(["$unset": "age"], user_schema) else e { panic(e.message()) }
+    t.check(u0.size == 1 && u0[0] == "age", "$unset single string extracted")
+    uh: Record = ["age": true]
+    u1 = extract_unset_paths(["$unset": uh], user_schema) else e { panic(e.message()) }
+    t.check(u1.size == 1 && u1[0] == "age", "$unset hash extracted")
+    ua: Array(AnyData) = ["active"]
+    u2 = extract_unset_paths(["$unset": ua], user_schema) else e { panic(e.message()) }
+    t.check(u2.size == 1 && u2[0] == "active", "$unset array extracted")
+    if _ = extract_unset_paths(["$unset": ["email": true]], user_schema) { t.check(false, "unset required") } else _ { t.check(true, "unset required blocked") }
+    if _ = extract_unset_paths(["$unset": ["id": true]], user_schema) { t.check(false, "unset id") } else _ { t.check(true, "unset id blocked") }
+    if _ = extract_unset_paths(["$unset": ["ghost": true]], user_schema) { t.check(false, "unset unknown") } else _ { t.check(true, "unset unknown blocked") }
+    if _ = extract_unset_paths(["$unset": ["$bad": true]], user_schema) { t.check(false, "unset $bad") } else _ { t.check(true, "unset $bad blocked") }
+    bad_ua: Array(AnyData) = [123]
+    if _ = extract_unset_paths(["$unset": bad_ua], user_schema) { t.check(false, "unset non-str array") } else _ { t.check(true, "unset non-str array blocked") }
+    u_noschema = extract_unset_paths(["$unset": ["any_field": true]], nil) else e { panic(e.message()) }
+    t.check(u_noschema.size == 1, "unset schemaless ok")
+    if _ = extract_unset_paths(["$unset": 123], user_schema) { t.check(false, "unset bad type") } else _ { t.check(true, "unset bad type blocked") }
+
+    // validate_patch_keys allows schema nested paths and rejects unknown nested paths & $ operators
+    p1 = validate_patch_keys(["profile.bio": "hi", "id": "skip", "$unset": uh], user_schema) else e { panic(e.message()) }
+    t.check(p1.size == 1, "valid nested path accepted")
+    p_noschema = validate_patch_keys(["a.b": "hi"], nil) else e { panic(e.message()) }
+    t.check(p_noschema.size == 1, "schemaless nested path accepted")
+    if _ = validate_patch_keys(["profile.nope": "hi"], user_schema) { t.check(false, "unknown nested") } else _ { t.check(true, "unknown nested rejected") }
+    if _ = validate_patch_keys(["$inc": 1], user_schema) { t.check(false, "$inc") } else _ { t.check(true, "unsupported $ operator rejected") }
+
+    // validate_match_keys
+    t.check(!is_ok_svc(validate_match_keys(Hash(String, AnyData).new(), user_schema)), "empty match rejected")
+    t.check(!is_ok_svc(validate_match_keys(["id": "1"], user_schema)), "id match rejected")
+    t.check(!is_ok_svc(validate_match_keys(["$where": "1"], user_schema)), "$ match rejected")
+    t.check(!is_ok_svc(validate_match_keys(["ghost": "1"], user_schema)), "unknown match rejected")
+    t.check(is_ok_svc(validate_match_keys(["name": "Alice"], user_schema)), "valid match ok")
+    nil
+  })
+
+  t.finish()
+}

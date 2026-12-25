@@ -1,0 +1,378 @@
+// Top-down live API / E2E tests for alumna_mongo against Docker MongoDB 8 (rs0):
+// Alumna App HTTP CRUD, queries, $sort/$limit/$skip/$select, unique indexes (422),
+// $unset, patch_where, ACID transactions (commit + rollback), GridFS Bytes, and Change Streams.
+
+import alumna { App, AppClient, Context, Method, Schema, ServiceError }
+import alumna.query { Op, TypedCondition }
+import alumna.types { AnyData, Record }
+import alumna_mongo
+import alumna_mongo.encryption { MongoEncryption }
+import mongo
+import std.process
+import std.testing
+import std.time
+
+fn str_field(rec: Record, key: String): String {
+  if v = rec.get(key) {
+    switch v {
+      case s: String { return s }
+      else { }
+    }
+  }
+  ""
+}
+
+fn int_field(rec: Record, key: String): Int {
+  if v = rec.get(key) {
+    switch v {
+      case n: Int { return n }
+      else { }
+    }
+  }
+  -1
+}
+
+fn main {
+  t = std.testing.Test.new()
+  uri = process.env("ALUMNA_MONGO_URI") ?? "mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true"
+  topo = process.env("ALUMNA_MONGO_TOPOLOGY") ?? "replicaset"
+  is_clustered = topo != "standalone"
+  db_name = "alumna_mongo_api_test"
+
+  t.test("Alumna App HTTP CRUD, queries, unique indexes, $unset, and patch_where", () {
+    m = if _ = process.env("ALUMNA_MONGO_URI") {
+      alumna_mongo.from_env("ALUMNA_MONGO_URI") else e { panic("from_env: ${e.message()}") }
+    } else {
+      alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    }
+    defer m.close()
+    t.check(!m.is_closed(), "mongo pool open")
+
+    user_schema = Schema.new()
+      .str("email", unique: true, partial: true)
+      .str("name", min_length: 1, indexed: true)
+      .int("age", required: false)
+      .bool("active", required: false)
+      .float("score", required: false)
+      .str("note", required: false)
+      .index(["name", "age"], unique: false)
+
+    // Use a unique collection name per run so retries start clean
+    coll_name = "users_${alumna_mongo.new_oid()}"
+    msvc = m.service(db_name, coll_name, schema: user_schema, max_limit: 2) else e {
+      panic("service: ${e.message()}")
+    }
+    msvc.create_indexes() else e { panic("create_indexes: ${e.message()}") }
+
+    app = App.new().mount("/users", msvc.to_service())
+    compiled = app.compile() else e { panic("compile: ${e.message()}") }
+    client = AppClient.new(compiled)
+
+    // 1. POST /users (201) with rich types (bool, float, int, str)
+    r1 = client.post("/users", ["email": "alice@example.com", "name": "Alice", "age": 30, "active": true, "score": 9.5, "note": "vip"])
+    t.check(r1.status() == 201, "POST /users 201")
+    u1 = r1.json_record() else _ { panic("u1 json") }
+    id1 = str_field(u1, "id")
+    t.check(alumna_mongo.is_valid_oid(id1), "created id is 24-hex ObjectId")
+
+    // Duplicate email -> 422
+    r_dup = client.post("/users", ["email": "alice@example.com", "name": "Alice2", "age": 20])
+    t.check(r_dup.status() == 422, "duplicate unique email returns 422")
+
+    // Create 2 more users
+    r2 = client.post("/users", ["email": "bob@example.com", "name": "Bob", "age": 25])
+    r3 = client.post("/users", ["email": "carol@example.com", "name": "Carol", "age": 40])
+    t.check(r2.status() == 201 && r3.status() == 201, "created Bob and Carol")
+
+    // 2. GET /users/:id (200 + 404)
+    rg = client.get("/users/${id1}")
+    t.check(rg.status() == 200, "GET /users/:id 200")
+    ug = rg.json_record() else _ { panic("ug json") }
+    t.check(str_field(ug, "name") == "Alice" && int_field(ug, "age") == 30, "GET returns exact fields")
+    t.check(client.get("/users/507f1f77bcf86cd799439011").status() == 404, "GET missing oid -> 404")
+    t.check(client.get("/users/not-an-oid").status() == 404, "GET invalid oid -> 404")
+
+    // 3. GET /users with filter, $sort, $limit (clamped by max_limit=2), $select
+    rf = client.get("/users?age[$gte]=25&$sort=age:-1&$limit=10&$select=name,age")
+    t.check(rf.status() == 200, "GET /users filtered 200")
+    recs = rf.json_records() else _ { panic("recs json") }
+    t.check(recs.size == 2, "max_limit=2 clamps $limit=10")
+    t.check(str_field(recs[0], "name") == "Carol" && str_field(recs[1], "name") == "Alice", "$sort age:-1 ordering")
+    t.check(str_field(recs[0], "email") == "", "$select excluded email")
+
+    // Exclusion projection ($select=-note)
+    rf_exc = client.get("/users?name=Alice&$select=-note")
+    t.check(rf_exc.status() == 200, "GET exclusion projection 200")
+    exc_recs = rf_exc.json_records() else _ { panic("exc json") }
+    t.check(exc_recs.size == 1 && str_field(exc_recs[0], "note") == "", "$select=-note excluded note")
+
+    // Simple paginated GET /users?$limit=2&$skip=1 (raw BSON fast path)
+    rf_page = client.get("/users?$limit=2&$skip=1")
+    t.check(rf_page.status() == 200, "GET /users paginated 200")
+    page_recs = rf_page.json_records() else _ { panic("page json") }
+    t.check(page_recs.size == 2, "paginated $limit=2&$skip=1 returns 2 docs")
+
+    // Extended query ops: $or, $contains, $exists, $in, $ne duplicate ops
+    rf_or = client.get("/users?$or[0][name]=Alice&$or[1][age][$gte]=40")
+    t.check(rf_or.status() == 200, "GET /users $or 200")
+    or_recs = rf_or.json_records() else _ { panic("or json") }
+    t.check(or_recs.size == 2, "$or matched Alice and Carol")
+
+    rf_cnt = client.get("/users?name[$contains]=li&note[$exists]=true")
+    t.check(rf_cnt.status() == 200, "GET /users $contains+$exists 200")
+    cnt_recs = rf_cnt.json_records() else _ { panic("cnt json") }
+    t.check(cnt_recs.size == 1 && str_field(cnt_recs[0], "name") == "Alice", "$contains + $exists matched Alice")
+
+    rf_dup = client.get("/users?age[$ne]=25&age[$ne]=40")
+    t.check(rf_dup.status() == 200, "GET /users duplicate $ne 200")
+    dup_recs = rf_dup.json_records() else _ { panic("dup json") }
+    t.check(dup_recs.size == 1 && str_field(dup_recs[0], "name") == "Alice", "duplicate $ne matched Alice")
+
+    // $limit=0 returns [] (never unlimited!)
+    rf0 = client.get("/users?$limit=0")
+    t.check(rf0.status() == 200, "GET /users?$limit=0 200")
+    recs0 = rf0.json_records() else _ { panic("recs0 json") }
+    t.check(recs0.size == 0, "$limit=0 returns empty array")
+
+    // 4. PUT /users/:id (200)
+    ru = client.put("/users/${id1}", ["email": "alice@example.com", "name": "Alice Updated", "age": 31, "note": "keep"])
+    t.check(ru.status() == 200, "PUT /users/:id 200")
+    uu = ru.json_record() else _ { panic("uu json") }
+    t.check(str_field(uu, "name") == "Alice Updated" && int_field(uu, "age") == 31, "PUT updated record")
+
+    // 5. PATCH /users/:id with $unset (object + single string) + empty no-op PATCH
+    unset_map: Record = ["note": true]
+    rp = client.patch("/users/${id1}", ["age": 32, "$unset": unset_map])
+    t.check(rp.status() == 200, "PATCH /users/:id 200")
+    up = rp.json_record() else _ { panic("up json") }
+    t.check(int_field(up, "age") == 32 && str_field(up, "note") == "", "PATCH updated age and $unset note")
+
+    rp_s = client.patch("/users/${id1}", ["note": "tmp"])
+    t.check(rp_s.status() == 200, "PATCH set note 200")
+    us_ctx = Context.new("/users/${id1}", Method.patch, id: id1)
+    us_ctx.data = ["$unset": "note"]
+    up_us = msvc.patch(us_ctx) else e { panic("single-string $unset: ${e.message()}") }
+    t.check(str_field(up_us, "note") == "", "single-string $unset removed note")
+
+    rp_noop = client.patch("/users/${id1}", Hash(String, AnyData).new())
+    t.check(rp_noop.status() == 200, "empty PATCH /users/:id 200")
+
+    // 6. patch_where and patch_where_typed conditional atomic updates
+    pw_ctx = Context.new("/users/${id1}", Method.patch, id: id1)
+    pw_ctx.data = ["age": 33]
+    pw_ok = msvc.patch_where(pw_ctx, ["age": 32]) else e { panic("pw ok: ${e.message()}") }
+    t.check(int_field(pw_ok, "age") == 33, "patch_where succeeds when condition matches")
+    pw_miss = switch msvc.patch_where(pw_ctx, ["age": 999]) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(pw_miss == 404, "patch_where returns 404 when condition misses")
+
+    conds = Hash(String, Array(TypedCondition)).new()
+    conds["age"] = [TypedCondition { op: Op.eq, val: 33 }]
+    pw_ctx2 = Context.new("/users/${id1}", Method.patch, id: id1)
+    pw_ctx2.data = ["age": 34]
+    pwt_ok = switch msvc.patch_where_typed(pw_ctx2, conds) {
+      case r: Record { int_field(r, "age") == 34 }
+      else { false }
+    }
+    t.check(pwt_ok, "patch_where_typed succeeds when condition matches")
+    pwt_miss = switch msvc.patch_where_typed(pw_ctx2, conds) {
+      case nil { true }
+      else { false }
+    }
+    t.check(pwt_miss, "patch_where_typed returns nil when condition misses on existing doc")
+
+    // 7. DELETE /users/:id (204) then 404
+    t.check(client.delete("/users/${id1}").status() == 204, "DELETE /users/:id 204")
+    t.check(client.delete("/users/${id1}").status() == 404, "second DELETE returns 404")
+    nil
+  })
+
+  t.test("GridFS, FLE1 encryption, and topology-aware Transactions + Change Streams", () {
+    m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    defer m.close()
+
+    // GridFS binary upload/download/by_name/rename/find/delete
+    gfs = m.gridfs(db_name, bucket_name: "files_${alumna_mongo.new_oid()}", chunk_size_bytes: 65536) else e { panic(e.message()) }
+    payload = "hello\u{0}binary\u{ff}gridfs".bytes
+    file_id = gfs.upload_bytes("doc.bin", payload, metadata: ["kind": "test"]) else e { panic("upload: ${e.message()}") }
+    t.check(alumna_mongo.is_valid_oid(file_id), "GridFS upload returned valid oid")
+    dl = gfs.download_bytes(file_id) else e { panic("download: ${e.message()}") }
+    t.check(dl.size == payload.size && dl[0] == payload[0] && dl[5] == 0, "GridFS download_bytes exact")
+    dl_by_name = gfs.download_by_name("doc.bin", revision: -1) else e { panic("dl_by_name: ${e.message()}") }
+    t.check(dl_by_name.size == payload.size, "GridFS download_by_name exact")
+    gfs.rename(file_id, "doc2.bin") else e { panic("rename: ${e.message()}") }
+    ren_cnt = gfs.rename_by_name("doc2.bin", "doc3.bin") else e { panic("rename_by_name: ${e.message()}") }
+    t.check(ren_cnt == 1, "GridFS rename + rename_by_name ok")
+    listed = gfs.find() else e { panic("gfs find: ${e.message()}") }
+    t.check(listed.size == 1, "GridFS find lists 1 file")
+    del_cnt = gfs.delete_by_name("doc3.bin") else e { panic("delete_by_name: ${e.message()}") }
+    t.check(del_cnt == 1, "GridFS delete_by_name ok")
+    del_again = switch gfs.delete(file_id) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(del_again == 404, "GridFS second delete -> 404")
+    dl_after = switch gfs.download_bytes(file_id) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(dl_after == 404, "GridFS download after delete -> 404")
+
+    // FLE1 Client-Side Field Level Encryption (local KMS, works on all 4 topologies)
+    mk_buf = Buf.new(96)
+    for ki in 0..96 {
+      mk_buf.push_byte((ki + 11) & 255)
+    }
+    enc_schema = Schema.new().str("name").str("ssn", required: false).str("note", required: false)
+    enc_cfg = MongoEncryption.create("encryption.__keyVault_${alumna_mongo.new_oid()}", mk_buf.to_bytes(), ["ssn": "deterministic", "note": "random"]) else e {
+      panic("enc_cfg: ${e.message()}")
+    }
+    enc_coll = "enc_${alumna_mongo.new_oid()}"
+    enc_svc = m.service(db_name, enc_coll, schema: enc_schema, encryption: enc_cfg) else e {
+      panic("enc_svc: ${e.message()}")
+    }
+    ec_ctx = Context.new("/enc", Method.create)
+    ec_ctx.data = ["name": "Ada", "ssn": "123-45-6789", "note": "top secret"]
+    ec_rec = enc_svc.create(ec_ctx) else e { panic("enc create: ${e.message()}") }
+    ec_id = str_field(ec_rec, "id")
+    // Verify raw collection does NOT contain plaintext SSN
+    raw_svc = m.service(db_name, enc_coll) else e { panic(e.message()) }
+    raw_rec = raw_svc.get(Context.new("/enc/${ec_id}", Method.get, id: ec_id)) else e { panic(e.message()) }
+    raw_is_bytes = if rr = raw_rec {
+      if sv = rr.get("ssn") {
+        switch sv { case Bytes { true } else { false } }
+      } else { false }
+    } else { false }
+    t.check(raw_is_bytes, "FLE1 stores encrypted field as BSON Binary ciphertext on disk")
+    // Encrypted get & deterministic equality find decrypt back to plaintext
+    eg_rec = enc_svc.get(Context.new("/enc/${ec_id}", Method.get, id: ec_id)) else e { panic("enc get: ${e.message()}") }
+    eg_ssn = if er = eg_rec { str_field(er, "ssn") } else { "" }
+    eg_note = if er = eg_rec { str_field(er, "note") } else { "" }
+    t.check(eg_ssn == "123-45-6789" && eg_note == "top secret", "FLE1 get decrypts deterministic & random fields")
+    ef_recs = enc_svc.find(Context.new("/enc", Method.find, params: alumna.ParamsView.new([("ssn", "123-45-6789")]))) else e {
+      panic("enc find: ${e.message()}")
+    }
+    t.check(ef_recs.size == 1 && str_field(ef_recs[0], "ssn") == "123-45-6789", "FLE1 deterministic equality query matches & decrypts")
+    ef_or_recs = enc_svc.find(Context.new("/enc", Method.find, params: alumna.ParamsView.new([("$or[0][ssn]", "123-45-6789"), ("$or[1][name]", "NoSuch")]))) else e {
+      panic("enc $or find: ${e.message()}")
+    }
+    t.check(ef_or_recs.size == 1 && str_field(ef_or_recs[0], "ssn") == "123-45-6789", "FLE1 $or query matches & decrypts")
+    epw_ctx = Context.new("/enc/${ec_id}", Method.patch, id: ec_id)
+    epw_ctx.data = ["ssn": "987-65-4321", "name": "Ada Updated"]
+    epw_res = enc_svc.patch_where(epw_ctx, ["ssn": "123-45-6789"]) else e { panic("enc patch_where: ${e.message()}") }
+    t.check(str_field(epw_res, "ssn") == "987-65-4321" && str_field(epw_res, "name") == "Ada Updated", "FLE1 patch_where matches ciphertext, re-encrypts update, and decrypts result")
+    // Verify updated SSN is still encrypted on disk
+    raw_after = raw_svc.get(Context.new("/enc/${ec_id}", Method.get, id: ec_id)) else e { panic(e.message()) }
+    raw_after_bytes = if rr = raw_after {
+      if sv = rr.get("ssn") { switch sv { case Bytes { true } else { false } } } else { false }
+    } else { false }
+    t.check(raw_after_bytes, "FLE1 patch_where keeps field encrypted on disk")
+
+    if is_clustered {
+      tx_coll = "tx_${alumna_mongo.new_oid()}"
+      seed_svc = m.service(db_name, tx_coll) else e { panic(e.message()) }
+      seed_ctx = Context.new("/tx", Method.create)
+      seed_ctx.data = ["tag": "seed"]
+      _ = seed_svc.create(seed_ctx) else e { panic(e.message()) }
+
+      // Commit transaction (insert, find, update, patch, empty patch, get, remove)
+      m.transaction((tx): Void | ServiceError {
+        r = tx.insert_one(db_name, tx_coll, ["tag": "committed", "n": 1])?
+        id = str_field(r, "id")
+        _ = tx.update(db_name, tx_coll, id, ["tag": "committed", "n": 1])?
+        _ = tx.patch(db_name, tx_coll, id, ["n": 2])?
+        noop = tx.patch(db_name, tx_coll, id, Hash(String, AnyData).new())?
+        if str_field(noop, "tag") != "committed" || int_field(noop, "n") != 2 {
+          return ServiceError.internal("empty tx.patch wiped fields")
+        }
+        in_tx = tx.find(db_name, tx_coll, Context.new("/tx", Method.find))?
+        if in_tx.size == 0 {
+          return ServiceError.internal("tx.find returned empty")
+        }
+        got = tx.get(db_name, tx_coll, id)?
+        if _ = got { } else { return ServiceError.internal("missing in tx") }
+        tmp = tx.insert_one(db_name, tx_coll, ["tag": "ephemeral"])?
+        tx.remove(db_name, tx_coll, str_field(tmp, "id"))?
+        nil
+      }) else e { panic("tx commit: ${e.message()}") }
+
+      // Rollback transaction
+      rb_status = switch m.transaction((tx): Void | ServiceError {
+        _ = tx.insert_one(db_name, tx_coll, ["tag": "rolled_back"])?
+        ServiceError.conflict("force rollback")
+      }) {
+        case e: ServiceError { e.status }
+        else { 0 }
+      }
+      t.check(rb_status == 409, "transaction aborts and returns caller ServiceError")
+
+      // Verify committed doc exists and rolled_back doc does NOT exist
+      all_tx = seed_svc.find(Context.new("/tx", Method.find)) else e { panic(e.message()) }
+      saw_committed = false
+      saw_rolled_back = false
+      for r in all_tx {
+        tag = str_field(r, "tag")
+        if tag == "committed" && int_field(r, "n") == 2 { saw_committed = true }
+        if tag == "rolled_back" { saw_rolled_back = true }
+      }
+      t.check(saw_committed && !saw_rolled_back, "transaction commit persisted and abort rolled back")
+
+      // Change Stream on collection (typed opts + next_event) + database-level watch
+      cs_coll = "cs_${alumna_mongo.new_oid()}"
+      cs_svc = m.service(db_name, cs_coll) else e { panic(e.message()) }
+      cs = m.watch(db_name, cs_coll, max_await_time_ms: 500, full_document: "updateLookup") else e { panic("watch: ${e.message()}") }
+      defer cs.close()
+      cs_db = m.watch(db_name, max_await_time_ms: 200) else e { panic("db watch: ${e.message()}") }
+      defer cs_db.close()
+
+      ins_ctx = Context.new("/cs", Method.create)
+      ins_ctx.data = ["hello": "stream"]
+      _ = cs_svc.create(ins_ctx) else e { panic("cs create: ${e.message()}") }
+
+      got_ev = false
+      for _i in 0..10 {
+        switch cs.next_event() {
+          case e: ServiceError { panic("cs next_event: ${e.message()}") }
+          case ev: Record {
+            if str_field(ev, "operation_type") == "insert" && ev.has("full_document") {
+              got_ev = true
+              break
+            }
+          }
+          case nil { }
+        }
+      }
+      t.check(got_ev, "ChangeStream next_event observed decoded live insert event")
+      t.check(!cs.resume_token().is_nil(), "ChangeStream resume_token populated")
+      cs_db.close()
+      cs.close()
+      t.check(cs.is_closed(), "MongoChangeStream.close releases stream and pooled client")
+    } else {
+      // Standalone topology: verify transactions & change streams return clean errors
+      tx_coll = "tx_standalone_${alumna_mongo.new_oid()}"
+      st_tx = switch m.transaction((tx): Void | ServiceError {
+        _ = tx.insert_one(db_name, tx_coll, ["tag": "nope"])?
+        nil
+      }) {
+        case e: ServiceError { e.status }
+        else { 0 }
+      }
+      t.check(st_tx == 500, "standalone transaction returns clean 500 error")
+      if cs = m.watch(db_name, tx_coll, max_await_time_ms: 200) {
+        st_cs = switch cs.next_event() {
+          case e: ServiceError { e.status }
+          else { 0 }
+        }
+        cs.close()
+        t.check(st_cs == 500, "standalone change stream returns clean 500 error")
+      } else _ {
+        t.check(true, "standalone change stream rejected on open")
+      }
+    }
+    nil
+  })
+
+  t.finish()
+}
