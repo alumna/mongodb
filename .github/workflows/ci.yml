@@ -192,6 +192,16 @@ jobs:
           set -euo pipefail
           TOPO="${{ matrix.topology }}"
           IMG="public.ecr.aws/docker/library/mongo:8.0"
+          pull_image() {
+            local img="$1"
+            for attempt in 1 2 3; do
+              if docker pull "$img"; then
+                return 0
+              fi
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
           wait_until() {
             local desc="$1"
             shift
@@ -204,6 +214,7 @@ jobs:
             echo "Timed out waiting for: $desc" >&2
             return 1
           }
+          pull_image "$IMG"
           # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
           case "$TOPO" in
             standalone)
@@ -245,6 +256,7 @@ jobs:
               echo "ALUMNA_MONGO_URI=mongodb://127.0.0.1:27098/" >> "$GITHUB_ENV"
               ;;
             load-balanced)
+              pull_image "public.ecr.aws/docker/library/haproxy:3.1-alpine"
               docker network create alumna-lb-net
               docker run -d --rm --name alumna-cfg --network alumna-lb-net \
                 -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \

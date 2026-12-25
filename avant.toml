@@ -4,7 +4,7 @@ version = "2.0.0"
 
 [dependencies]
 alumna = { git = "https://github.com/alumna/backend.git", rev = "49833ed1801e69cb98bd9b991a0d628002758e1d" }
-mongo = { git = "https://github.com/avant-lang/mongodb.git", rev = "54d363d48508ed3847c0cd390cff11183676c2d9" }
+mongo = { git = "https://github.com/avant-lang/mongodb.git", rev = "f6fa03660a84cd1b2d882c07efb301c788768485" }
 bson = { git = "https://github.com/avant-lang/bson.git", rev = "493d11882a547763f1c9613afd1de1d503572f73" }
 
 [link]
