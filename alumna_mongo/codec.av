@@ -412,6 +412,11 @@ fn as_rec_any(v: AnyData): Record? {
   }
 }
 
+pub fn format_uuid_bytes(bs: Bytes): String {
+  h = hex.encode(bs)
+  "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
 fn decode_extjson_rec(obj: Record, depth: Int): AnyData | ServiceError {
   if obj.size == 1 {
     if oid_v = obj.get("$oid") {
@@ -462,6 +467,13 @@ fn decode_extjson_rec(obj: Record, depth: Int): AnyData | ServiceError {
           if b64 = as_str_any(b64_v) {
             decoded = b64.bytes.from_base64() else _ {
               return ServiceError.internal("invalid base64 in MongoDB $binary field")
+            }
+            if st_v = bin_obj.get("subType") {
+              if st = as_str_any(st_v) {
+                if st == "04" && decoded.size == 16 {
+                  return format_uuid_bytes(decoded)
+                }
+              }
             }
             return decoded
           }

@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  test:
+  unit:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,23 +25,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config cmake libssl-dev libsasl2-dev zlib1g-dev libzstd-dev libsnappy-dev curl
 
-      - name: Cache mongo-c-driver 2.2.2
+      - name: Cache libmongocrypt 1.17.0 + mongo-c-driver 2.2.2
         id: cache-mongoc
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /usr/local/mongoc2
-          key: mongoc2-2.2.2-${{ runner.os }}-${{ runner.arch }}
+          key: mongoc2-2.2.2-csfle-1.17.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Build mongo-c-driver 2.2.2 (if not cached)
+      - name: Build libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 (if not cached)
         if: steps.cache-mongoc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          curl -fsSL https://github.com/mongodb/libmongocrypt/archive/refs/tags/1.17.0.tar.gz -o /tmp/libmongocrypt.tar.gz
+          echo "ab02791be452f649960023e6316580c4d81a6f26d6ec2280b8bf8e27ee450092  /tmp/libmongocrypt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libmongocrypt.tar.gz -C /tmp
+          cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_VERSION=1.17.0 \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_ONLINE_TESTS=OFF
+          cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
+          sudo cmake --install /tmp/libmongocrypt-build
+          rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
+
           curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz -o /tmp/mongo-c-driver.tar.gz
           echo "4012109159c877b9784b9f34e204f7ab9615400bb099e6a37099c6bdb0bd6556  /tmp/mongo-c-driver.tar.gz" | sha256sum -c -
           tar -xzf /tmp/mongo-c-driver.tar.gz -C /tmp
           cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongoc-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DCMAKE_PREFIX_PATH=/usr/local/mongoc2 \
+            -DENABLE_CLIENT_SIDE_ENCRYPTION=ON \
             -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF \
             -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_MONGOC=ON -DENABLE_BSON=ON
           cmake --build /tmp/mongoc-build -j"$(nproc)"
@@ -77,45 +92,6 @@ jobs:
       - name: Mutation testing gate
         run: avant test --mutate --jobs 4 --mutate-filter /alumna_mongo --mutate-min 90 tests/unit/
 
-      - name: Start MongoDB 8 replica set
-        run: |
-          set -euo pipefail
-          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
-          docker run -d --rm --name alumna-mongo-ci \
-            -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
-            -p 127.0.0.1:27098:27098 \
-            public.ecr.aws/docker/library/mongo:8.0 --replSet rs0 --port 27098 --bind_ip_all
-          ready=0
-          for _ in $(seq 1 30); do
-            if docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
-          test "$ready" -eq 1
-          docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27098"}]})'
-          primary=0
-          for _ in $(seq 1 30); do
-            if docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true; then
-              primary=1
-              break
-            fi
-            sleep 1
-          done
-          test "$primary" -eq 1
-
-      - name: Live MongoDB 8 API tests with coverage
-        env:
-          ALUMNA_MONGO_URI: mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true
-        run: |
-          avant test --coverage --junit junit-api.xml tests/api/
-          cp coverage/lcov.info coverage/api.lcov
-
-      - name: Stop MongoDB 8 container
-        if: always()
-        run: docker stop alumna-mongo-ci || true
-
       - name: Upload unit coverage to Codecov (soft)
         if: always() && hashFiles('coverage/unit.lcov') != ''
         continue-on-error: true
@@ -124,17 +100,6 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/unit.lcov
           flags: unit
-          fail_ci_if_error: false
-          disable_search: true
-
-      - name: Upload API coverage to Codecov (soft)
-        if: always() && hashFiles('coverage/api.lcov') != ''
-        continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage/api.lcov
-          flags: api
           fail_ci_if_error: false
           disable_search: true
 
@@ -150,8 +115,205 @@ jobs:
           fail_ci_if_error: false
           disable_search: true
 
+  live:
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [standalone, replicaset, sharded, load-balanced]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake libssl-dev libsasl2-dev zlib1g-dev libzstd-dev libsnappy-dev curl
+
+      - name: Restore libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 cache
+        id: cache-mongoc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/mongoc2
+          key: mongoc2-2.2.2-csfle-1.17.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build libmongocrypt 1.17.0 + mongo-c-driver 2.2.2 (if cache miss)
+        if: steps.cache-mongoc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/mongodb/libmongocrypt/archive/refs/tags/1.17.0.tar.gz -o /tmp/libmongocrypt.tar.gz
+          echo "ab02791be452f649960023e6316580c4d81a6f26d6ec2280b8bf8e27ee450092  /tmp/libmongocrypt.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libmongocrypt.tar.gz -C /tmp
+          cmake -S /tmp/libmongocrypt-1.17.0 -B /tmp/libmongocrypt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DBUILD_VERSION=1.17.0 \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_ONLINE_TESTS=OFF
+          cmake --build /tmp/libmongocrypt-build -j"$(nproc)"
+          sudo cmake --install /tmp/libmongocrypt-build
+          rm -rf /tmp/libmongocrypt.tar.gz /tmp/libmongocrypt-1.17.0 /tmp/libmongocrypt-build
+
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz -o /tmp/mongo-c-driver.tar.gz
+          echo "4012109159c877b9784b9f34e204f7ab9615400bb099e6a37099c6bdb0bd6556  /tmp/mongo-c-driver.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mongo-c-driver.tar.gz -C /tmp
+          cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongoc-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
+            -DCMAKE_PREFIX_PATH=/usr/local/mongoc2 \
+            -DENABLE_CLIENT_SIDE_ENCRYPTION=ON \
+            -DENABLE_AUTOMATIC_INIT_AND_CLEANUP=OFF \
+            -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_MONGOC=ON -DENABLE_BSON=ON
+          cmake --build /tmp/mongoc-build -j"$(nproc)"
+          sudo cmake --install /tmp/mongoc-build
+          rm -rf /tmp/mongo-c-driver.tar.gz /tmp/mongo-c-driver-2.2.2 /tmp/mongoc-build
+
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        run: |
+          echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Avant v0.86.0
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.avant"
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          echo "80e7721134ae13515b51f1c61ff97973faa6c40be3f88af82a05dc67574b762f  /tmp/avant.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          rm -f /tmp/avant.tar.gz
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
+
+      - name: Fetch dependencies
+        run: avant fetch
+
+      - name: Start MongoDB 8 topology (${{ matrix.topology }})
+        run: |
+          set -euo pipefail
+          TOPO="${{ matrix.topology }}"
+          IMG="public.ecr.aws/docker/library/mongo:8.0"
+          wait_until() {
+            local desc="$1"
+            shift
+            for _ in $(seq 1 45); do
+              if "$@"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for: $desc" >&2
+            return 1
+          }
+          # GLIBC_TUNABLES=glibc.pthread.rseq=1 prevents SERVER-121912 aborts on kernel 6.19+.
+          case "$TOPO" in
+            standalone)
+              docker run -d --rm --name alumna-mongo-ci \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27098:27098 \
+                "$IMG" --port 27098 --bind_ip_all
+              wait_until "standalone ping" bash -c 'docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              echo "ALUMNA_MONGO_URI=mongodb://127.0.0.1:27098/" >> "$GITHUB_ENV"
+              ;;
+            replicaset)
+              docker run -d --rm --name alumna-mongo-ci \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27098:27098 \
+                "$IMG" --replSet rs0 --port 27098 --bind_ip_all
+              wait_until "replicaset ping" bash -c 'docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27098"}]})'
+              wait_until "replicaset primary" bash -c 'docker exec alumna-mongo-ci mongosh --port 27098 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              echo "ALUMNA_MONGO_URI=mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true" >> "$GITHUB_ENV"
+              ;;
+            sharded)
+              docker network create alumna-sharded-net
+              docker run -d --rm --name alumna-cfg --network alumna-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --configsvr --replSet cfg --port 27019 --bind_ip_all
+              docker run -d --rm --name alumna-sh1 --network alumna-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --shardsvr --replSet sh1 --port 27018 --bind_ip_all
+              wait_until "cfg + sh1 ping" bash -c 'docker exec alumna-cfg mongosh --port 27019 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1 && docker exec alumna-sh1 mongosh --port 27018 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec alumna-cfg mongosh --port 27019 --quiet --eval 'rs.initiate({_id:"cfg",configsvr:true,members:[{_id:0,host:"alumna-cfg:27019"}]})'
+              docker exec alumna-sh1 mongosh --port 27018 --quiet --eval 'rs.initiate({_id:"sh1",members:[{_id:0,host:"alumna-sh1:27018"}]})'
+              wait_until "cfg + sh1 primary" bash -c 'docker exec alumna-cfg mongosh --port 27019 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && docker exec alumna-sh1 mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              docker run -d --rm --name alumna-mongos --network alumna-sharded-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                -p 127.0.0.1:27098:27098 \
+                "$IMG" mongos --configdb cfg/alumna-cfg:27019 --port 27098 --bind_ip_all
+              wait_until "mongos ping" bash -c 'docker exec alumna-mongos mongosh --port 27098 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec alumna-mongos mongosh --port 27098 --quiet --eval 'sh.addShard("sh1/alumna-sh1:27018")'
+              echo "ALUMNA_MONGO_URI=mongodb://127.0.0.1:27098/" >> "$GITHUB_ENV"
+              ;;
+            load-balanced)
+              docker network create alumna-lb-net
+              docker run -d --rm --name alumna-cfg --network alumna-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --configsvr --replSet cfg --port 27019 --bind_ip_all
+              docker run -d --rm --name alumna-sh1 --network alumna-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" --shardsvr --replSet sh1 --port 27018 --bind_ip_all
+              wait_until "cfg + sh1 ping" bash -c 'docker exec alumna-cfg mongosh --port 27019 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1 && docker exec alumna-sh1 mongosh --port 27018 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec alumna-cfg mongosh --port 27019 --quiet --eval 'rs.initiate({_id:"cfg",configsvr:true,members:[{_id:0,host:"alumna-cfg:27019"}]})'
+              docker exec alumna-sh1 mongosh --port 27018 --quiet --eval 'rs.initiate({_id:"sh1",members:[{_id:0,host:"alumna-sh1:27018"}]})'
+              wait_until "cfg + sh1 primary" bash -c 'docker exec alumna-cfg mongosh --port 27019 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && docker exec alumna-sh1 mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
+              docker run -d --rm --name alumna-mongos --network alumna-lb-net \
+                -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
+                "$IMG" mongos --configdb cfg/alumna-cfg:27019 --port 27017 --bind_ip_all
+              wait_until "mongos ping" bash -c 'docker exec alumna-mongos mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              docker exec alumna-mongos mongosh --port 27017 --quiet --eval 'sh.addShard("sh1/alumna-sh1:27018")'
+              cat <<'EOF' > /tmp/haproxy.cfg
+          global
+            maxconn 256
+          defaults
+            mode tcp
+            timeout connect 5s
+            timeout client 60s
+            timeout server 60s
+          frontend mongo_in
+            bind *:27098
+            default_backend mongo_out
+          backend mongo_out
+            server m1 alumna-mongos:27017
+          EOF
+              docker run -d --rm --name alumna-haproxy --network alumna-lb-net \
+                -p 127.0.0.1:27098:27098 \
+                -v /tmp/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro \
+                public.ecr.aws/docker/library/haproxy:3.1-alpine
+              wait_until "haproxy load-balanced ping" bash -c 'docker exec alumna-mongos mongosh "mongodb://alumna-haproxy:27098/?loadBalanced=true" --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
+              echo "ALUMNA_MONGO_URI=mongodb://127.0.0.1:27098/?loadBalanced=true" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Live MongoDB 8 API tests (${{ matrix.topology }})
+        env:
+          ALUMNA_MONGO_TOPOLOGY: ${{ matrix.topology }}
+        run: |
+          if [ "${{ matrix.topology }}" = "replicaset" ]; then
+            avant test --coverage --junit junit-api.xml tests/api/
+            cp coverage/lcov.info coverage/api.lcov
+          else
+            avant test tests/api/
+          fi
+
+      - name: Stop MongoDB 8 containers
+        if: always()
+        run: |
+          docker stop alumna-mongo-ci alumna-haproxy alumna-mongos alumna-sh1 alumna-cfg 2>/dev/null || true
+          docker network rm alumna-sharded-net alumna-lb-net 2>/dev/null || true
+
+      - name: Upload API coverage to Codecov (soft)
+        if: always() && matrix.topology == 'replicaset' && hashFiles('coverage/api.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/api.lcov
+          flags: api
+          fail_ci_if_error: false
+          disable_search: true
+
       - name: Upload API test analytics to Codecov (soft)
-        if: always() && hashFiles('junit-api.xml') != ''
+        if: always() && matrix.topology == 'replicaset' && hashFiles('junit-api.xml') != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:

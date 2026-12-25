@@ -2,6 +2,7 @@
 
 import alumna.error { ServiceError }
 import alumna.types { AnyData, Record }
+import alumna_mongo.codec { format_uuid_bytes }
 import bson {
   Binary,
   BsonIter,
@@ -11,7 +12,9 @@ import bson {
   Document,
   ObjectId,
   decode,
+  format_decimal128,
   subtype_generic,
+  subtype_uuid,
   type_array,
   type_binary,
   type_bool,
@@ -194,7 +197,6 @@ pub fn encode_record_bson(oid_hex: String, data: Record): Bytes | ServiceError {
 
 fn bson_val_to_any(v: BsonValue): AnyData {
   switch v {
-    case null_val { nil }
     case bool_val (b) { b }
     case int32 (n) { n }
     case int64 (n) { n }
@@ -202,7 +204,13 @@ fn bson_val_to_any(v: BsonValue): AnyData {
     case str (s) { s }
     case oid (o) { o.to_hex() }
     case datetime (dt) { dt.to_time() }
-    case bin (b) { b.data }
+    case bin (b) {
+      if b.subtype == subtype_uuid && b.data.size == 16 {
+        format_uuid_bytes(b.data)
+      } else {
+        b.data
+      }
+    }
     case doc (d) { bson_doc_to_record(d, false) }
     case arr (xs) {
       out: Array(AnyData) = []
@@ -212,6 +220,16 @@ fn bson_val_to_any(v: BsonValue): AnyData {
       }
       out
     }
+    case decimal128 (d) { format_decimal128(d) }
+    case regex (rx) { rx.pattern }
+    case timestamp (ts) { "${ts.t}:${ts.i}" }
+    case code (c) { c.code }
+    case symbol (sym) { sym.value }
+    case code_w_scope (cs) { cs.code }
+    case dbpointer (dp) { "${dp.ref_ns}:${dp.oid.to_hex()}" }
+    case min_key { "$minKey" }
+    case max_key { "$maxKey" }
+    case undef { "$undefined" }
     else { nil }
   }
 }

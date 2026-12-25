@@ -1,0 +1,134 @@
+// Bottom-up offline unit tests for alumna_mongo.encryption config & key-id extraction.
+
+import alumna.error { StoreError }
+import alumna_mongo.encryption {
+  MongoEncryption,
+  algorithm_deterministic,
+  algorithm_random,
+  extract_key_id_b64,
+  is_valid_key_id_b64,
+  local_key_bytes,
+  local_kms_json,
+  normalize_algorithm,
+  open_client_encryption,
+  parse_decrypted_envelope,
+  parse_encrypted_envelope
+}
+import mongo
+import std.testing
+
+fn make_key(n: Int): Bytes {
+  b = Buf.new(n)
+  for i in 0..n {
+    b.push_byte((i + 1) & 255)
+  }
+  b.to_bytes()
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("normalize_algorithm, local_kms_json, MongoEncryption.create validation", () {
+    a1 = normalize_algorithm("deterministic") else _ { "" }
+    a2 = normalize_algorithm(algorithm_deterministic) else _ { "" }
+    a3 = normalize_algorithm("random") else _ { "" }
+    a4 = normalize_algorithm(algorithm_random) else _ { "" }
+    t.check(a1 == algorithm_deterministic, "deterministic shorthand")
+    t.check(a2 == algorithm_deterministic, "deterministic full")
+    t.check(a3 == algorithm_random, "random shorthand")
+    t.check(a4 == algorithm_random, "random full")
+    if _ = normalize_algorithm("aes") { t.fail("bad algo") } else _ { t.check(true, "unknown algorithm rejected") }
+
+    good_key = make_key(local_key_bytes)
+    kms = local_kms_json(good_key) else e { panic(e.message()) }
+    t.check(kms.contains("\"local\"") && kms.contains("\"subType\":\"00\""), "local_kms_json valid")
+    if _ = local_kms_json(make_key(32)) { t.fail("short key") } else _ { t.check(true, "short master key rejected") }
+
+    // key_id_b64 validation (16-byte base64 UUID only, no JSON injection chars)
+    t.check(is_valid_key_id_b64("AAAAAAAAAAAAAAAAAAAAAA=="), "valid 16-byte base64 UUID")
+    t.check(is_valid_key_id_b64("0123456789+/azAZ01234g=="), "valid base64 charset boundaries")
+    t.check(!is_valid_key_id_b64(""), "empty key_id_b64 invalid")
+    t.check(!is_valid_key_id_b64("AAAA"), "short base64 (!= 16 bytes) invalid")
+    t.check(!is_valid_key_id_b64("bad!chars\"inject"), "non-base64 / quote injection invalid")
+    t.check(!is_valid_key_id_b64("A==="), "malformed base64 padding invalid")
+
+    enc = MongoEncryption.create("encryption.__keyVault", good_key, ["ssn": "deterministic", "note": "random"]) else e {
+      panic(e.message())
+    }
+    t.check(enc.key_vault_db == "encryption" && enc.key_vault_coll == "__keyVault", "namespace split")
+    enc_dots = MongoEncryption.create("a.b.c", good_key, ["ssn": "deterministic"]) else e { panic(e.message()) }
+    t.check(enc_dots.key_vault_db == "a" && enc_dots.key_vault_coll == "b.c", "namespace splits on first dot")
+    t.check((enc.field_algorithm("ssn") ?? "") == algorithm_deterministic, "ssn deterministic")
+    t.check((enc.field_algorithm("note") ?? "") == algorithm_random, "note random")
+    t.check(enc.field_algorithm("other").is_nil(), "unmarked field -> nil")
+
+    // Invalid key_id_b64 rejected in create
+    if _ = MongoEncryption.create("enc.kv", good_key, ["ssn": "deterministic"], key_id_b64: "AAAA") {
+      t.fail("short key_id_b64")
+    } else _ {
+      t.check(true, "short key_id_b64 rejected")
+    }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["ssn": "deterministic"], key_id_b64: "bad\"inject") {
+      t.fail("inject key_id_b64")
+    } else _ {
+      t.check(true, "injection key_id_b64 rejected")
+    }
+
+    // Namespace validation
+    if _ = MongoEncryption.create("nodot", good_key, ["ssn": "deterministic"]) { t.fail("nodot") } else _ { t.check(true, "no dot rejected") }
+    if _ = MongoEncryption.create(".coll", good_key, ["ssn": "deterministic"]) { t.fail("leading dot") } else _ { t.check(true, "leading dot rejected") }
+    if _ = MongoEncryption.create("db.", good_key, ["ssn": "deterministic"]) { t.fail("trailing dot") } else _ { t.check(true, "trailing dot rejected") }
+    if _ = MongoEncryption.create("db.co ll", good_key, ["ssn": "deterministic"]) { t.fail("space ns") } else _ { t.check(true, "space in ns rejected") }
+    if _ = MongoEncryption.create("db.c\u{0}l", good_key, ["ssn": "deterministic"]) { t.fail("nul ns") } else _ { t.check(true, "NUL in ns rejected") }
+
+    // Fields validation (id, _id, empty, dotted, $, NUL)
+    empty_fields = Hash(String, String).new()
+    if _ = MongoEncryption.create("enc.kv", good_key, empty_fields) { t.fail("empty fields") } else _ { t.check(true, "empty fields rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["id": "deterministic"]) { t.fail("encrypt id") } else _ { t.check(true, "encrypt id rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["_id": "random"]) { t.fail("encrypt _id") } else _ { t.check(true, "encrypt _id rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["": "random"]) { t.fail("empty field") } else _ { t.check(true, "empty field rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["a.b": "random"]) { t.fail("dotted field") } else _ { t.check(true, "dotted field rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["$ssn": "random"]) { t.fail("$ field") } else _ { t.check(true, "$ field rejected") }
+    if _ = MongoEncryption.create("enc.kv", good_key, ["a\u{0}b": "random"]) { t.fail("nul field") } else _ { t.check(true, "NUL field rejected") }
+    nil
+  })
+
+  t.test("extract_key_id_b64 handles direct $binary, v, documents, and invalid replies", () {
+    k1 = "AAAAAAAAAAAAAAAAAAAAAA=="
+    k2 = "AQEBAQEBAQEBAQEBAQEBAQ=="
+    k3 = "AgICAgICAgICAgICAgICAg=="
+    t.check((extract_key_id_b64("{\"$binary\":{\"base64\":\"${k1}\",\"subType\":\"04\"}}") ?? "") == k1, "direct $binary")
+    t.check((extract_key_id_b64("{\"v\":{\"$binary\":{\"base64\":\"${k2}\",\"subType\":\"04\"}}}") ?? "") == k2, "v wrapper")
+    t.check((extract_key_id_b64("{\"documents\":[{\"_id\":{\"$binary\":{\"base64\":\"${k3}\",\"subType\":\"04\"}}}]}") ?? "") == k3, "documents list")
+    t.check(extract_key_id_b64("not json").is_nil(), "bad json -> nil")
+    t.check(extract_key_id_b64("{\"$binary\":{\"base64\":\"AAAA\"}}").is_nil(), "short base64 -> nil")
+    t.check(extract_key_id_b64("{\"$binary\":{\"base64\":\"\"}}").is_nil(), "empty base64 -> nil")
+    t.check(extract_key_id_b64("{\"$binary\":{\"base64\":123}}").is_nil(), "non-string base64 -> nil")
+    t.check(extract_key_id_b64("{\"$binary\":123}").is_nil(), "non-obj $binary -> nil")
+    t.check(extract_key_id_b64("{\"v\":123}").is_nil(), "non-obj v -> nil")
+    t.check(extract_key_id_b64("{\"documents\":123}").is_nil(), "non-arr documents -> nil")
+    t.check(extract_key_id_b64("{\"documents\":[123,{\"_id\":123}]}").is_nil(), "non-obj doc/_id -> nil")
+
+    // Envelope parsers
+    pe_ok = parse_encrypted_envelope("{\"v\":{\"$binary\":{\"base64\":\"AAAA\",\"subType\":\"06\"}}}") else e { panic(e.message()) }
+    t.check(pe_ok.has("$binary"), "parse_encrypted_envelope ok")
+    if _ = parse_encrypted_envelope("not json") { t.fail("bad ct json") } else _ { t.check(true, "parse_encrypted_envelope bad json") }
+    if _ = parse_encrypted_envelope("{}") { t.fail("missing v") } else _ { t.check(true, "parse_encrypted_envelope missing v") }
+    if _ = parse_encrypted_envelope("{\"v\":123}") { t.fail("non-obj v") } else _ { t.check(true, "parse_encrypted_envelope non-obj v") }
+
+    pd_ok = parse_decrypted_envelope("{\"v\":\"hello\"}") else e { panic(e.message()) }
+    t.check((switch pd_ok { case s: String { s == "hello" } else { false } }), "parse_decrypted_envelope ok")
+    pd_nil = parse_decrypted_envelope("{}") else e { panic(e.message()) }
+    t.check((switch pd_nil { case nil { true } else { false } }), "parse_decrypted_envelope missing v -> nil")
+    if _ = parse_decrypted_envelope("not json") { t.fail("bad pt json") } else _ { t.check(true, "parse_decrypted_envelope bad json") }
+
+    // open_client_encryption error on closed client
+    c = mongo.connect("mongodb://127.0.0.1:27017") else e { panic(e.message()) }
+    c.close()
+    enc = MongoEncryption.create("encryption.__keyVault", make_key(local_key_bytes), ["ssn": "deterministic"]) else e { panic(e.message()) }
+    if _ = open_client_encryption(c, enc) { t.fail("closed client ce") } else _ { t.check(true, "open_client_encryption on closed client fails") }
+    nil
+  })
+
+  t.finish()
+}

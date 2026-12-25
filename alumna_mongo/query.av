@@ -293,9 +293,11 @@ pub fn build_filter_json(
   buf.to_s()
 }
 
-pub fn build_query_filter_json(q: Query, schema: Schema?): String | ServiceError {
-  typed = q.typed_filters(schema)?
-  or_groups = q.typed_or_groups(schema)?
+pub fn build_query_parts_filter_json(
+  typed: Hash(String, Array(TypedCondition)),
+  or_groups: Array(Hash(String, Array(TypedCondition))),
+  schema: Schema?
+): String | ServiceError {
   base_json = build_filter_json(typed, schema)?
   if or_groups.size == 0 {
     return base_json
@@ -315,6 +317,12 @@ pub fn build_query_filter_json(q: Query, schema: Schema?): String | ServiceError
     return or_json
   }
   "{\"$and\":[${base_json},${or_json}]}"
+}
+
+pub fn build_query_filter_json(q: Query, schema: Schema?): String | ServiceError {
+  typed = q.typed_filters(schema)?
+  or_groups = q.typed_or_groups(schema)?
+  build_query_parts_filter_json(typed, or_groups, schema)
 }
 
 pub fn effective_limit(q: Query, max_limit: Int?): Int? {
@@ -638,6 +646,10 @@ pub fn extract_unset_paths(data: Record, schema: Schema?): Array(String) | Servi
   out: Array(String) = []
   raw = data.get("$unset") ?? return out
   switch raw {
+    case k: String {
+      check_unset_field(k, schema)?
+      out.push(k)
+    }
     case h: Hash(String, AnyData) {
       for k, _v in h {
         _ = _v
@@ -659,7 +671,7 @@ pub fn extract_unset_paths(data: Record, schema: Schema?): Array(String) | Servi
       }
     }
     else {
-      return ServiceError.bad_request("$unset must be an object or array of field names")
+      return ServiceError.bad_request("$unset must be a field name, object, or array of field names")
     }
   }
   out

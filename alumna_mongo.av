@@ -3,6 +3,7 @@
 
 import alumna.error { StoreError }
 pub import alumna_mongo.codec { is_valid_oid, new_oid, sanitize_error, validate_uri }
+pub import alumna_mongo.encryption { EncryptedField, MongoEncryption, algorithm_deterministic, algorithm_random }
 pub import alumna_mongo.query { IndexPlan, IndexSpec }
 pub import alumna_mongo.service { Mongo, MongoChangeStream, MongoGridFS, MongoRunner, MongoService, MongoTx }
 

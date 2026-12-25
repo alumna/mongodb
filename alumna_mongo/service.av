@@ -3,6 +3,7 @@
 
 import alumna.context { Context }
 import alumna.error { ServiceError, StoreError }
+import alumna.json_codec { decode_record }
 import alumna.query { TypedCondition }
 import alumna.schema { Schema }
 import alumna.service { Service }
@@ -19,6 +20,7 @@ import alumna_mongo.bson_bridge {
 }
 import alumna_mongo.codec {
   decode_doc_json,
+  decode_doc_rec,
   decode_docs_json,
   decode_find_and_modify_value,
   encode_document,
@@ -36,11 +38,21 @@ import alumna_mongo.codec {
   write_extjson_any,
   write_json_str
 }
+import alumna_mongo.encryption {
+  MongoEncryption,
+  decrypt_record,
+  encrypt_match_record,
+  encrypt_record,
+  encrypt_typed_filters,
+  open_client_encryption,
+  resolve_data_key_id
+}
 import alumna_mongo.query {
   IndexSpec,
   build_filter_json,
   build_find_opts_json,
   build_query_filter_json,
+  build_query_parts_filter_json,
   effective_limit,
   extract_unset_paths,
   prepare_indexes,
@@ -100,6 +112,14 @@ fn session_opts_json(session_id: Int): String {
   }
 }
 
+fn limit_one_opts(session_id: Int): String {
+  if session_id > 0 {
+    "{\"limit\":1,\"$sessionId\":${session_id}}"
+  } else {
+    "{\"limit\":1}"
+  }
+}
+
 fn find_and_modify_after_opts(session_id: Int): String {
   if session_id > 0 {
     "{\"returnDocument\":\"After\",\"$sessionId\":${session_id}}"
@@ -132,6 +152,8 @@ pub const class MongoService {
   pub max_limit: Int?
   pub index_specs: Array(IndexSpec)
   session_id: Int
+  encryption: MongoEncryption?
+  enc_key_id_b64: String
 
   fn initialize(
     self.pool,
@@ -146,7 +168,9 @@ pub const class MongoService {
     self.schema,
     self.max_limit,
     self.index_specs,
-    self.session_id
+    self.session_id,
+    self.encryption,
+    self.enc_key_id_b64
   ) {
   }
 
@@ -156,13 +180,19 @@ pub const class MongoService {
     collection: String,
     schema: Schema? = nil,
     max_limit: Int? = nil,
-    session_id: Int = 0
+    session_id: Int = 0,
+    encryption: MongoEncryption? = nil
   ): MongoService | ServiceError {
     if database.size == 0 || collection.size == 0 {
       return ServiceError.bad_request("database and collection names are required")
     }
     plan = prepare_indexes(collection, schema)?
     specs = plan.specs
+    key_id_b64 = if enc = encryption {
+      resolve_data_key_id(pool, enc)?
+    } else {
+      ""
+    }
     find_f = (flt: String, opts: String): String | mongo.MongoError {
       client = pool.pop()?
       defer client.close()
@@ -171,6 +201,18 @@ pub const class MongoService {
       coll.find(flt, opts)
     }
     ins_f = (oid: String, data: Record, sid: Int): Void | ServiceError {
+      if enc = encryption {
+        client = pool.pop() else e { return map_mongo_err_specs(e, specs) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        enc_data = encrypt_record(ce, enc, key_id_b64, data)?
+        doc_json = encode_document(oid, enc_data)?
+        coll = client.collection(database, collection) else e { return map_mongo_err_specs(e, specs) }
+        defer coll.close()
+        _ = coll.insert_one(doc_json, session_opts_json(sid)) else e { return map_mongo_err_specs(e, specs) }
+        return
+      }
       doc_bs = encode_record_bson(oid, data)?
       client = pool.pop() else e { return map_mongo_err_specs(e, specs) }
       defer client.close()
@@ -179,6 +221,18 @@ pub const class MongoService {
       _ = coll.insert_one_bson(doc_bs, encode_session_opts_bson(sid)) else e { return map_mongo_err_specs(e, specs) }
     }
     rep_f = (raw_id: String, data: Record, sid: Int): Bool | ServiceError {
+      if enc = encryption {
+        client = pool.pop() else e { return map_mongo_err_specs(e, specs) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        enc_data = encrypt_record(ce, enc, key_id_b64, data)?
+        rep_json = encode_document(raw_id, enc_data)?
+        coll = client.collection(database, collection) else e { return map_mongo_err_specs(e, specs) }
+        defer coll.close()
+        reply = coll.replace_one(encode_oid_filter(raw_id), rep_json, session_opts_json(sid)) else e { return map_mongo_err_specs(e, specs) }
+        return extract_reply_count(reply, "matchedCount") > 0
+      }
       flt_bs = encode_oid_filter_bson(raw_id)?
       rep_bs = encode_record_bson(raw_id, data)?
       client = pool.pop() else e { return map_mongo_err_specs(e, specs) }
@@ -211,7 +265,7 @@ pub const class MongoService {
       defer coll.close()
       coll.create_index(keys, opts)
     }
-    MongoService.new(pool, find_f, ins_f, rep_f, fam_f, del_f, idx_f, database, collection, schema, max_limit, specs, session_id)
+    MongoService.new(pool, find_f, ins_f, rep_f, fam_f, del_f, idx_f, database, collection, schema, max_limit, specs, session_id, encryption, key_id_b64)
   }
 
   pub fn self.from_runner(
@@ -237,7 +291,7 @@ pub const class MongoService {
       reply = (runner.delete_one_fn)(encode_oid_filter(raw_id), session_opts_json(sid)) else e { return map_mongo_err_specs(e, specs) }
       extract_reply_count(reply, "deletedCount") > 0
     }
-    MongoService.new(nil, runner.find_fn, ins_f, rep_f, runner.find_one_and_update_fn, del_f, runner.create_index_fn, database, collection, schema, max_limit, specs, session_id)
+    MongoService.new(nil, runner.find_fn, ins_f, rep_f, runner.find_one_and_update_fn, del_f, runner.create_index_fn, database, collection, schema, max_limit, specs, session_id, nil, "")
   }
 
   fn map_err(e: mongo.MongoError): ServiceError {
@@ -261,7 +315,6 @@ pub const class MongoService {
 
   pub fn find(ctx: Context): Array(Record) | ServiceError {
     q = ctx.query()
-    filter_json = build_query_filter_json(q, self.schema)?
     opts_json = build_find_opts_json(q, self.schema, self.max_limit, self.session_id)?
     // MongoDB interprets limit: 0 as unlimited; short-circuit to [] before querying.
     lim = effective_limit(q, self.max_limit)
@@ -270,6 +323,33 @@ pub const class MongoService {
         return []
       }
     }
+    if enc = self.encryption {
+      if p = self.pool {
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        typed = q.typed_filters(self.schema)?
+        or_groups = q.typed_or_groups(self.schema)?
+        enc_typed = encrypt_typed_filters(ce, enc, self.enc_key_id_b64, typed)?
+        enc_or_groups: Array(Hash(String, Array(TypedCondition))) = []
+        for grp in or_groups {
+          enc_or_groups.push(encrypt_typed_filters(ce, enc, self.enc_key_id_b64, grp)?)
+        }
+        enc_filter = build_query_parts_filter_json(enc_typed, enc_or_groups, self.schema)?
+        coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+        defer coll.close()
+        raw = coll.find(enc_filter, opts_json) else e { return self.map_err(e) }
+        docs = decode_docs_json(raw)?
+        out: Array(Record) = []
+        out.reserve(docs.size)
+        for doc in docs {
+          out.push(decrypt_record(ce, enc, doc)?)
+        }
+        return out
+      }
+    }
+    filter_json = build_query_filter_json(q, self.schema)?
     // Live Pool fast path for simple paginated find: raw BSON cursor decode via BsonIter
     if filter_json == "{}" && q.sort.size == 0 && q.select.size == 0 {
       if p = self.pool {
@@ -305,16 +385,17 @@ pub const class MongoService {
       defer coll.close()
       doc_opt = coll.find_one_bson(flt_bs, opts_bs) else e { return self.map_err(e) }
       if raw_doc = doc_opt {
-        return decode_record_bson(raw_doc)
+        rec = decode_record_bson(raw_doc)?
+        if enc = self.encryption {
+          ce = open_client_encryption(client, enc)?
+          defer ce.close()
+          return decrypt_record(ce, enc, rec)
+        }
+        return rec
       }
       return nil
     }
-    opts = if self.session_id > 0 {
-      "{\"limit\":1,\"$sessionId\":${self.session_id}}"
-    } else {
-      "{\"limit\":1}"
-    }
-    raw = self.exec_find(encode_oid_filter(raw_id), opts)?
+    raw = self.exec_find(encode_oid_filter(raw_id), limit_one_opts(self.session_id))?
     docs = decode_docs_json(raw)?
     if docs.size == 0 {
       return nil
@@ -346,12 +427,7 @@ pub const class MongoService {
     unset_paths = extract_unset_paths(data, self.schema)?
     set_fields = validate_patch_keys(data, self.schema)?
     if set_fields.size == 0 && unset_paths.size == 0 {
-      opts = if self.session_id > 0 {
-        "{\"limit\":1,\"$sessionId\":${self.session_id}}"
-      } else {
-        "{\"limit\":1}"
-      }
-      raw = self.exec_find(filter_json, opts)?
+      raw = self.exec_find(filter_json, limit_one_opts(self.session_id))?
       docs = decode_docs_json(raw)?
       if docs.size == 0 {
         return ServiceError.not_found()
@@ -364,12 +440,52 @@ pub const class MongoService {
     doc
   }
 
+  fn apply_encrypted_patch_filter(
+    client: mongo.Client,
+    ce: mongo.ClientEncryption,
+    enc: MongoEncryption,
+    filter_json: String,
+    data: Record
+  ): Record | ServiceError {
+    unset_paths = extract_unset_paths(data, self.schema)?
+    for up in unset_paths {
+      if enc.is_encrypted_subpath(up) {
+        return ServiceError.bad_request("Cannot unset dotted subpath of encrypted field: ${up}")
+      }
+    }
+    set_fields = validate_patch_keys(data, self.schema)?
+    coll = client.collection(self.database, self.collection) else e { return self.map_err(e) }
+    defer coll.close()
+    if set_fields.size == 0 && unset_paths.size == 0 {
+      raw = coll.find(filter_json, limit_one_opts(self.session_id)) else e { return self.map_err(e) }
+      docs = decode_docs_json(raw)?
+      if docs.size == 0 {
+        return ServiceError.not_found()
+      }
+      return decrypt_record(ce, enc, docs[0])
+    }
+    enc_set = encrypt_record(ce, enc, self.enc_key_id_b64, set_fields)?
+    upd_json = encode_update_doc(enc_set, unset_paths)?
+    reply = coll.find_one_and_update(filter_json, upd_json, find_and_modify_after_opts(self.session_id)) else e {
+      return self.map_err(e)
+    }
+    doc = decode_find_and_modify_value(reply)? ?? return ServiceError.not_found()
+    decrypt_record(ce, enc, doc)
+  }
+
   pub fn patch(ctx: Context): Record | ServiceError {
     raw_id = ctx.id ?? return ServiceError.bad_request("ID required for patch")
     if !is_valid_oid(raw_id) {
       return ServiceError.not_found()
     }
     if p = self.pool {
+      if enc = self.encryption {
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        return self.apply_encrypted_patch_filter(client, ce, enc, encode_oid_filter(raw_id), ctx.data)
+      }
       unset_paths = extract_unset_paths(ctx.data, self.schema)?
       set_fields = validate_patch_keys(ctx.data, self.schema)?
       flt_bs = encode_oid_filter_bson(raw_id)?
@@ -399,6 +515,17 @@ pub const class MongoService {
     if !is_valid_oid(raw_id) {
       return ServiceError.not_found()
     }
+    if enc = self.encryption {
+      if p = self.pool {
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        enc_eq = encrypt_match_record(ce, enc, self.enc_key_id_b64, equals)?
+        filter_json = encode_eq_filter(raw_id, enc_eq)?
+        return self.apply_encrypted_patch_filter(client, ce, enc, filter_json, ctx.data)
+      }
+    }
     filter_json = encode_eq_filter(raw_id, equals)?
     self.apply_patch_filter(filter_json, ctx.data)
   }
@@ -420,30 +547,57 @@ pub const class MongoService {
     }
   }
 
+  fn resolve_patch_where_err(ctx: Context, cond_json: String, e: ServiceError): Record? | ServiceError {
+    if e.status == 404 {
+      if cond_json == "{}" {
+        return e
+      }
+      existing = self.get(ctx) else ge { return ge }
+      if existing.is_nil() {
+        return ServiceError.not_found()
+      }
+      return nil
+    }
+    e
+  }
+
   pub fn patch_where_typed(ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
     raw_id = ctx.id ?? return ServiceError.bad_request("ID required for patch")
     if !is_valid_oid(raw_id) {
       return ServiceError.not_found()
     }
-    cond_json = build_filter_json(conds, self.schema)?
     oid_json = encode_oid_filter(raw_id)
+    if enc = self.encryption {
+      if p = self.pool {
+        client = p.pop() else e { return self.map_err(e) }
+        defer client.close()
+        ce = open_client_encryption(client, enc)?
+        defer ce.close()
+        enc_conds = encrypt_typed_filters(ce, enc, self.enc_key_id_b64, conds)?
+        cond_json = build_filter_json(enc_conds, self.schema)?
+        filter_json = if cond_json == "{}" {
+          oid_json
+        } else {
+          "{\"$and\":[${oid_json},${cond_json}]}"
+        }
+        res = self.apply_encrypted_patch_filter(client, ce, enc, filter_json, ctx.data) else e {
+          // Release the pooled client before calling `resolve_patch_where_err` -> `self.get`
+          // so a pool with `maxPoolSize=1` cannot self-deadlock on a nested `pool.pop()`.
+          ce.close()
+          client.close()
+          return self.resolve_patch_where_err(ctx, cond_json, e)
+        }
+        return res
+      }
+    }
+    cond_json = build_filter_json(conds, self.schema)?
     filter_json = if cond_json == "{}" {
       oid_json
     } else {
       "{\"$and\":[${oid_json},${cond_json}]}"
     }
     res = self.apply_patch_filter(filter_json, ctx.data) else e {
-      if e.status == 404 {
-        if cond_json == "{}" {
-          return e
-        }
-        existing = self.get(ctx) else ge { return ge }
-        if existing.is_nil() {
-          return ServiceError.not_found()
-        }
-        return nil
-      }
-      return e
+      return self.resolve_patch_where_err(ctx, cond_json, e)
     }
     res
   }
@@ -470,12 +624,50 @@ fn is_gridfs_not_found(msg: String): Bool {
   msg.contains("No file with given id exists") || msg.contains("File not found") || msg.contains("No file found") || msg.contains("No such file") || msg.contains("FileNotFound") || msg.contains("NamespaceNotFound")
 }
 
+fn encode_filename_filter(filename: String): String | ServiceError {
+  buf = Buf.new(32 + filename.size)
+  buf.push_str("{\"filename\":")
+  write_json_str(buf, filename)?
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}
+
+fn encode_rename_update(new_filename: String): String | ServiceError {
+  buf = Buf.new(40 + new_filename.size)
+  buf.push_str("{\"$set\":{\"filename\":")
+  write_json_str(buf, new_filename)?
+  buf.push_str("}}")
+  buf.to_s()
+}
+
+fn record_str_field(rec: Record, key: String): String? {
+  if v = rec.get(key) {
+    switch v {
+      case s: String { return s }
+      else { }
+    }
+  }
+  nil
+}
+
 pub const class MongoGridFS {
   pool: mongo.Pool
   pub database: String
+  pub bucket_name: String
   opts_json: String
 
-  fn initialize(self.pool, self.database, self.opts_json) {
+  fn initialize(self.pool, self.database, self.bucket_name, self.opts_json) {
+  }
+
+  fn files_collection: String {
+    "${self.bucket_name}.files"
+  }
+
+  fn open_bucket(client: mongo.Client): mongo.GridFSBucket | ServiceError {
+    bucket = client.gridfs_bucket(self.database, self.opts_json) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    bucket
   }
 
   pub fn upload_bytes(filename: String, data: Bytes, metadata: Record? = nil): String | ServiceError {
@@ -484,9 +676,7 @@ pub const class MongoGridFS {
     }
     client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
     defer client.close()
-    bucket = client.gridfs_bucket(self.database, self.opts_json) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
-    }
+    bucket = self.open_bucket(client)?
     defer bucket.close()
     up_opts = if meta = metadata {
       buf = Buf.new(64)
@@ -503,15 +693,8 @@ pub const class MongoGridFS {
     extract_uploaded_id(reply)
   }
 
-  pub fn download_bytes(id: String): Bytes | ServiceError {
-    if !is_valid_oid(id) {
-      return ServiceError.not_found()
-    }
-    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
-    defer client.close()
-    bucket = client.gridfs_bucket(self.database, self.opts_json) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
-    }
+  fn download_with_client(client: mongo.Client, id: String): Bytes | ServiceError {
+    bucket = self.open_bucket(client)?
     defer bucket.close()
     bs = bucket.download_bytes(encode_oid_filter(id)) else e {
       msg = e.message()
@@ -523,15 +706,8 @@ pub const class MongoGridFS {
     bs
   }
 
-  pub fn delete(id: String): Void | ServiceError {
-    if !is_valid_oid(id) {
-      return ServiceError.not_found()
-    }
-    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
-    defer client.close()
-    bucket = client.gridfs_bucket(self.database, self.opts_json) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
-    }
+  fn delete_with_client(client: mongo.Client, id: String): Void | ServiceError {
+    bucket = self.open_bucket(client)?
     defer bucket.close()
     bucket.delete_by_id(encode_oid_filter(id)) else e {
       msg = e.message()
@@ -542,18 +718,181 @@ pub const class MongoGridFS {
     }
   }
 
+  pub fn download_bytes(id: String): Bytes | ServiceError {
+    if !is_valid_oid(id) {
+      return ServiceError.not_found()
+    }
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    self.download_with_client(client, id)
+  }
+
+  // Downloads a GridFS file by filename and revision (-1 newest, 0 oldest, 1 second oldest, ...).
+  pub fn download_by_name(filename: String, revision: Int = -1): Bytes | ServiceError {
+    if filename.size == 0 {
+      return ServiceError.bad_request("filename cannot be empty")
+    }
+    flt = encode_filename_filter(filename)?
+    sort_dir = if revision >= 0 { 1 } else { -1 }
+    skip = if revision >= 0 { revision } else { -(revision + 1) }
+    opts = "{\"sort\":{\"uploadDate\":${sort_dir}},\"skip\":${skip},\"limit\":1}"
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    files = client.collection(self.database, self.files_collection()) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    defer files.close()
+    raw = files.find(flt, opts) else e { return ServiceError.internal(sanitize_error(e.message())) }
+    docs = decode_docs_json(raw)?
+    if docs.size == 0 {
+      return ServiceError.not_found()
+    }
+    file_id = record_str_field(docs[0], "id") ?? return ServiceError.not_found()
+    if !is_valid_oid(file_id) {
+      return ServiceError.not_found()
+    }
+    self.download_with_client(client, file_id)
+  }
+
+  pub fn delete(id: String): Void | ServiceError {
+    if !is_valid_oid(id) {
+      return ServiceError.not_found()
+    }
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    self.delete_with_client(client, id)
+  }
+
+  // Deletes every GridFS file matching `filename`. Returns the number deleted, or 404 if none matched.
+  pub fn delete_by_name(filename: String): Int | ServiceError {
+    if filename.size == 0 {
+      return ServiceError.bad_request("filename cannot be empty")
+    }
+    flt = encode_filename_filter(filename)?
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    files = client.collection(self.database, self.files_collection()) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    defer files.close()
+    raw = files.find(flt, "") else e { return ServiceError.internal(sanitize_error(e.message())) }
+    docs = decode_docs_json(raw)?
+    if docs.size == 0 {
+      return ServiceError.not_found()
+    }
+    bucket = self.open_bucket(client)?
+    defer bucket.close()
+    deleted = 0
+    for doc in docs {
+      if file_id = record_str_field(doc, "id") {
+        if !is_valid_oid(file_id) {
+          continue
+        }
+        bucket.delete_by_id(encode_oid_filter(file_id)) else e {
+          msg = e.message()
+          if is_gridfs_not_found(msg) {
+            continue
+          }
+          return ServiceError.internal(sanitize_error(msg))
+        }
+        deleted += 1
+      }
+    }
+    if deleted == 0 {
+      return ServiceError.not_found()
+    }
+    deleted
+  }
+
+  pub fn rename(id: String, new_filename: String): Void | ServiceError {
+    if new_filename.size == 0 {
+      return ServiceError.bad_request("new_filename cannot be empty")
+    }
+    if !is_valid_oid(id) {
+      return ServiceError.not_found()
+    }
+    upd = encode_rename_update(new_filename)?
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    files = client.collection(self.database, self.files_collection()) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    defer files.close()
+    reply = files.update_one(encode_oid_filter(id), upd) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    if extract_reply_count(reply, "matchedCount") == 0 {
+      return ServiceError.not_found()
+    }
+  }
+
+  pub fn rename_by_name(filename: String, new_filename: String): Int | ServiceError {
+    if filename.size == 0 || new_filename.size == 0 {
+      return ServiceError.bad_request("filename and new_filename cannot be empty")
+    }
+    flt = encode_filename_filter(filename)?
+    upd = encode_rename_update(new_filename)?
+    client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
+    defer client.close()
+    files = client.collection(self.database, self.files_collection()) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    defer files.close()
+    reply = files.update_many(flt, upd) else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    matched = extract_reply_count(reply, "matchedCount")
+    if matched == 0 {
+      return ServiceError.not_found()
+    }
+    matched
+  }
+
   pub fn find(filter_json: String = "{}"): Array(Record) | ServiceError {
     client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
     defer client.close()
-    bucket = client.gridfs_bucket(self.database, self.opts_json) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
-    }
+    bucket = self.open_bucket(client)?
     defer bucket.close()
     raw = bucket.find(filter_json) else e {
       return ServiceError.internal(sanitize_error(e.message()))
     }
     decode_docs_json(raw)
   }
+}
+
+pub fn decode_change_event_json(raw_json: String): Record | ServiceError {
+  raw = decode_doc_json(raw_json)?
+  ev: Record = Hash(String, AnyData).new()
+  if tok = raw.get("id") {
+    ev["resume_token"] = tok
+  }
+  if op = raw.get("operationType") {
+    ev["operation_type"] = op
+  }
+  if dk = raw.get("documentKey") {
+    switch dk {
+      case h: Hash(String, AnyData) {
+        mapped = decode_doc_rec(h)?
+        ev["document_key"] = mapped
+        if did = mapped.get("id") {
+          ev["document_id"] = did
+        }
+      }
+      else { }
+    }
+  }
+  if fd = raw.get("fullDocument") {
+    switch fd {
+      case h: Hash(String, AnyData) {
+        ev["full_document"] = decode_doc_rec(h)?
+      }
+      else { }
+    }
+  }
+  if ns = raw.get("ns") {
+    ev["ns"] = ns
+  }
+  ev
 }
 
 // Owning wrapper around `mongo.ChangeStream` that immediately returns the popped
@@ -573,6 +912,18 @@ pub class MongoChangeStream {
     self.cs.next()
   }
 
+  // Returns the next change stream event decoded into a normalized Alumna Record
+  // (`operation_type`, `resume_token`, `document_key`, `document_id`, `full_document`, `ns`).
+  pub fn next_event: Record? | ServiceError {
+    raw_opt = self.cs.next() else e {
+      return ServiceError.internal(sanitize_error(e.message()))
+    }
+    if raw = raw_opt {
+      return decode_change_event_json(raw)
+    }
+    nil
+  }
+
   pub fn resume_token: String? {
     self.cs.resume_token()
   }
@@ -584,13 +935,26 @@ pub class MongoChangeStream {
 }
 
 // Transaction handle bound to a live MongoDB client + session.
-// Use `tx.insert_one(...)`, `tx.get(...)`, `tx.patch(...)`, and `tx.remove(...)`
-// inside `mongo.transaction(...)`.
+// Use `tx.insert_one(...)`, `tx.get(...)`, `tx.find(...)`, `tx.update(...)`,
+// `tx.patch(...)`, and `tx.remove(...)` inside `mongo.transaction(...)`.
 pub class MongoTx {
   client: mongo.Client
   pub session_id: Int
+  transient_failed: Bool
 
   fn initialize(self.client, self.session_id) {
+    self.transient_failed = false
+  }
+
+  pub fn saw_transient: Bool {
+    self.transient_failed
+  }
+
+  fn handle_err(e: mongo.MongoError, specs: Array(IndexSpec) = []): ServiceError {
+    if e.is_transient_transaction() {
+      self.transient_failed = true
+    }
+    map_mongo_err_specs(e, specs)
   }
 
   pub fn insert_one(database: String, collection: String, data: Record, schema: Schema? = nil): Record | ServiceError {
@@ -599,11 +963,11 @@ pub class MongoTx {
     oid = new_oid()
     doc_bs = encode_record_bson(oid, data)?
     coll = self.client.collection(database, collection) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e, plan.specs)
     }
     defer coll.close()
     _ = coll.insert_one_bson(doc_bs, encode_session_opts_bson(self.session_id)) else e {
-      return map_mongo_err_specs(e, plan.specs)
+      return self.handle_err(e, plan.specs)
     }
     record_from_data(oid, data)
   }
@@ -614,11 +978,11 @@ pub class MongoTx {
     }
     flt_bs = encode_oid_filter_bson(id)?
     coll = self.client.collection(database, collection) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e)
     }
     defer coll.close()
     doc_opt = coll.find_one_bson(flt_bs, encode_session_opts_bson(self.session_id)) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e)
     }
     if raw_doc = doc_opt {
       return decode_record_bson(raw_doc)
@@ -635,22 +999,75 @@ pub class MongoTx {
     set_fields = validate_patch_keys(data, schema)?
     flt_bs = encode_oid_filter_bson(id)?
     coll = self.client.collection(database, collection) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e, plan.specs)
     }
     defer coll.close()
     if set_fields.size == 0 && unset_paths.size == 0 {
       doc_opt = coll.find_one_bson(flt_bs, encode_session_opts_bson(self.session_id)) else e {
-        return ServiceError.internal(sanitize_error(e.message()))
+        return self.handle_err(e, plan.specs)
       }
       raw_doc = doc_opt ?? return ServiceError.not_found()
       return decode_record_bson(raw_doc)
     }
     upd_bs = encode_update_doc_bson(set_fields, unset_paths)?
     doc_opt = coll.find_one_and_update_bson(flt_bs, upd_bs, encode_find_and_modify_after_opts_bson(self.session_id)) else e {
-      return map_mongo_err_specs(e, plan.specs)
+      return self.handle_err(e, plan.specs)
     }
     raw_doc = doc_opt ?? return ServiceError.not_found()
     decode_record_bson(raw_doc)
+  }
+
+  pub fn find(
+    database: String,
+    collection: String,
+    ctx: Context,
+    schema: Schema? = nil,
+    max_limit: Int? = nil
+  ): Array(Record) | ServiceError {
+    q = ctx.query()
+    filter_json = build_query_filter_json(q, schema)?
+    opts_json = build_find_opts_json(q, schema, max_limit, self.session_id)?
+    lim = effective_limit(q, max_limit)
+    if l = lim {
+      if l == 0 {
+        return []
+      }
+    }
+    coll = self.client.collection(database, collection) else e {
+      return self.handle_err(e)
+    }
+    defer coll.close()
+    raw = coll.find(filter_json, opts_json) else e {
+      return self.handle_err(e)
+    }
+    decode_docs_json(raw)
+  }
+
+  pub fn update(
+    database: String,
+    collection: String,
+    id: String,
+    data: Record,
+    schema: Schema? = nil
+  ): Record | ServiceError {
+    validate_update_keys(data)?
+    if !is_valid_oid(id) {
+      return ServiceError.not_found()
+    }
+    plan = prepare_indexes(collection, schema)?
+    flt_bs = encode_oid_filter_bson(id)?
+    rep_bs = encode_record_bson(id, data)?
+    coll = self.client.collection(database, collection) else e {
+      return self.handle_err(e, plan.specs)
+    }
+    defer coll.close()
+    reply_bs = coll.replace_one_bson(flt_bs, rep_bs, encode_session_opts_bson(self.session_id)) else e {
+      return self.handle_err(e, plan.specs)
+    }
+    if extract_bson_count(reply_bs, "matchedCount") == 0 {
+      return ServiceError.not_found()
+    }
+    record_from_data(id, data)
   }
 
   pub fn remove(database: String, collection: String, id: String): Void | ServiceError {
@@ -659,11 +1076,11 @@ pub class MongoTx {
     }
     flt_bs = encode_oid_filter_bson(id)?
     coll = self.client.collection(database, collection) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e)
     }
     defer coll.close()
     reply_bs = coll.delete_one_bson(flt_bs, encode_session_opts_bson(self.session_id)) else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+      return self.handle_err(e)
     }
     if extract_bson_count(reply_bs, "deletedCount") == 0 {
       return ServiceError.not_found()
@@ -705,34 +1122,84 @@ pub const class Mongo {
     database: String,
     collection: String,
     schema: Schema? = nil,
-    max_limit: Int? = nil
+    max_limit: Int? = nil,
+    encryption: MongoEncryption? = nil
   ): MongoService | ServiceError {
-    MongoService.from_pool(self.pool, database, collection, schema: schema, max_limit: max_limit)
+    MongoService.from_pool(self.pool, database, collection, schema: schema, max_limit: max_limit, encryption: encryption)
   }
 
-  pub fn gridfs(database: String, bucket_name: String = "fs"): MongoGridFS | StoreError {
+  pub fn gridfs(database: String, bucket_name: String = "fs", chunk_size_bytes: Int? = nil): MongoGridFS | StoreError {
     if database.size == 0 || bucket_name.size == 0 {
       return StoreError { msg: "database and bucket_name are required" }
     }
-    buf = Buf.new(32)
+    buf = Buf.new(48)
     buf.push_str("{\"bucketName\":")
     write_json_str(buf, bucket_name) else e { return StoreError { msg: e.message() } }
+    if cs = chunk_size_bytes {
+      if cs <= 0 || cs > 2147483647 {
+        return StoreError { msg: "chunk_size_bytes must be between 1 and 2147483647" }
+      }
+      buf.push_str(",\"chunkSizeBytes\":${cs}")
+    }
     buf.push_byte(125) // '}'
-    MongoGridFS.new(self.pool, database, buf.to_s())
+    MongoGridFS.new(self.pool, database, bucket_name, buf.to_s())
   }
 
   pub fn watch(
     database: String,
     collection: String = "",
     pipeline_json: String = "{\"pipeline\": []}",
-    opts_json: String = ""
+    opts_json: String = "",
+    resume_after_json: String? = nil,
+    max_await_time_ms: Int? = nil,
+    full_document: String? = nil
   ): MongoChangeStream | StoreError {
     if database.size == 0 {
       return StoreError { msg: "database name is required" }
     }
+    has_typed = !resume_after_json.is_nil() || !max_await_time_ms.is_nil() || !full_document.is_nil()
+    if opts_json.size > 0 && has_typed {
+      return StoreError { msg: "Cannot combine opts_json with typed watch options" }
+    }
+    effective_opts = if opts_json.size > 0 {
+      opts_json
+    } else if has_typed {
+      obuf = Buf.new(64)
+      obuf.push_byte(123) // '{'
+      first = true
+      if ra = resume_after_json {
+        ra_obj = decode_record(ra) else _ {
+          return StoreError { msg: "resume_after_json must be a valid JSON object" }
+        }
+        obuf.push_str("\"resumeAfter\":")
+        write_extjson_any(obuf, ra_obj) else e { return StoreError { msg: e.message() } }
+        first = false
+      }
+      if ms = max_await_time_ms {
+        if ms < 0 {
+          return StoreError { msg: "max_await_time_ms must be non-negative" }
+        }
+        if !first {
+          obuf.push_byte(44)
+        }
+        obuf.push_str("\"maxAwaitTimeMS\":${ms}")
+        first = false
+      }
+      if fd = full_document {
+        if !first {
+          obuf.push_byte(44)
+        }
+        obuf.push_str("\"fullDocument\":")
+        write_json_str(obuf, fd) else e { return StoreError { msg: e.message() } }
+      }
+      obuf.push_byte(125) // '}'
+      obuf.to_s()
+    } else {
+      ""
+    }
     client = self.pool.pop() else e { return StoreError { msg: sanitize_error(e.message()) } }
     if collection.size == 0 {
-      cs = client.database_watch(database, pipeline_json, opts_json) else e {
+      cs = client.database_watch(database, pipeline_json, effective_opts) else e {
         client.close()
         return StoreError { msg: sanitize_error(e.message()) }
       }
@@ -742,7 +1209,7 @@ pub const class Mongo {
       client.close()
       return StoreError { msg: sanitize_error(e.message()) }
     }
-    cs = coll.watch(pipeline_json, opts_json) else e {
+    cs = coll.watch(pipeline_json, effective_opts) else e {
       coll.close()
       client.close()
       return StoreError { msg: sanitize_error(e.message()) }
@@ -751,19 +1218,49 @@ pub const class Mongo {
     MongoChangeStream.new(cs, client)
   }
 
-  pub fn transaction(f: fn(MongoTx): Void | ServiceError): Void | ServiceError {
+  pub fn transaction(f: fn(MongoTx): Void | ServiceError, max_retries: Int = 5): Void | ServiceError {
     client = self.pool.pop() else e { return ServiceError.internal(sanitize_error(e.message())) }
     defer client.close()
     sess = client.start_session() else e { return ServiceError.internal(sanitize_error(e.message())) }
     defer sess.close()
-    sess.start_transaction() else e { return ServiceError.internal(sanitize_error(e.message())) }
-    tx = MongoTx.new(client, sess.id())
-    (f)(tx) else e {
-      _ = sess.abort_transaction()
-      return e
-    }
-    sess.commit_transaction() else e {
-      return ServiceError.internal(sanitize_error(e.message()))
+    retries = if max_retries > 0 { max_retries } else { 1 }
+    attempt = 0
+    while attempt < retries {
+      sess.start_transaction() else e { return ServiceError.internal(sanitize_error(e.message())) }
+      tx = MongoTx.new(client, sess.id())
+      (f)(tx) else e {
+        _ = sess.abort_transaction()
+        if tx.saw_transient() && attempt + 1 < retries {
+          attempt += 1
+          continue
+        }
+        return e
+      }
+      commit_tries = 0
+      committed = false
+      retry_tx = false
+      while commit_tries < retries {
+        sess.commit_transaction() else ce {
+          if ce.is_unknown_transaction_commit() && ce.code != 50 && commit_tries + 1 < retries {
+            commit_tries += 1
+            continue
+          }
+          if ce.is_transient_transaction() && attempt + 1 < retries {
+            retry_tx = true
+            break
+          }
+          return ServiceError.internal(sanitize_error(ce.message()))
+        }
+        committed = true
+        break
+      }
+      if committed {
+        return
+      }
+      if retry_tx {
+        attempt += 1
+        continue
+      }
     }
   }
 }

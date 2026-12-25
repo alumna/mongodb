@@ -286,7 +286,9 @@ fn main {
     t.check(!is_ok_svc(validate_update_keys(["$set": 1])), "$ update rejected")
     t.check(is_ok_svc(validate_update_keys(["id": "x", "name": "ok"])), "valid update ok")
 
-    // extract_unset_paths supports both Hash and Array, blocks required fields & id
+    // extract_unset_paths supports String, Hash, and Array, blocks required fields & id
+    u0 = extract_unset_paths(["$unset": "age"], user_schema) else e { panic(e.message()) }
+    t.check(u0.size == 1 && u0[0] == "age", "$unset single string extracted")
     uh: Record = ["age": true]
     u1 = extract_unset_paths(["$unset": uh], user_schema) else e { panic(e.message()) }
     t.check(u1.size == 1 && u1[0] == "age", "$unset hash extracted")

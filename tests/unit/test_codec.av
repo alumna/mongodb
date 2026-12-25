@@ -210,6 +210,13 @@ fn main {
     plain_ej = decode_doc_json("{\"a\":{\"$date\":123},\"b\":{\"$binary\":123},\"c\":{\"$numberInt\":\"nope\"},\"d\":{\"$numberLong\":\"nope\"},\"e\":{\"$numberDouble\":\"nope\"},\"f\":{\"$oid\":9}}") else e { panic(e.message()) }
     t.check(plain_ej.size == 6, "malformed extjson wrappers preserved as plain records")
 
+    // Extended JSON $binary subType "04" (16-byte UUID) decodes to canonical UUID string (matching BSON bridge)
+    uuid_ej = decode_doc_json("{\"u\":{\"$binary\":{\"base64\":\"AAECAwQFBgcICQoLDA0ODw==\",\"subType\":\"04\"}},\"short_u\":{\"$binary\":{\"base64\":\"AAAA\",\"subType\":\"04\"}}}") else e { panic(e.message()) }
+    u_str = if uv = uuid_ej.get("u") { switch uv { case s: String { s } else { "" } } } else { "" }
+    t.check(u_str == "00010203-0405-0607-0809-0a0b0c0d0e0f", "extjson $binary subType 04 16B -> UUID string")
+    short_is_bytes = if sv = uuid_ej.get("short_u") { switch sv { case Bytes { true } else { false } } } else { false }
+    t.check(short_is_bytes, "extjson $binary subType 04 != 16B -> Bytes")
+
     // Reply helpers
     t.check(extract_reply_count("{\"matchedCount\":{\"$numberInt\":\"1\"}}", "matchedCount") == 1, "extract $numberInt count")
     t.check(extract_reply_count("{\"deletedCount\":{\"$numberLong\":\"2\"}}", "deletedCount") == 2, "extract $numberLong count")

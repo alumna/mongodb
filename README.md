@@ -1,8 +1,8 @@
 # alumna-mongo
 
-MongoDB adapter for [Alumna Backend](https://github.com/alumna/backend) in [Avant](https://github.com/avant-lang/avant), backed by [`avant-lang/mongodb`](https://github.com/avant-lang/mongodb) (`libmongoc2` + `libbson2`).
+MongoDB adapter for [Alumna Backend](https://github.com/alumna/backend) in [Avant](https://github.com/avant-lang/avant), backed by [`avant-lang/mongodb`](https://github.com/avant-lang/mongodb) (`libmongoc2` + `libbson2` + `libmongocrypt`).
 
-Provides a thread-safe `alumna.Service` implementation with full query operator translation, schema index management, conditional atomic updates (`patch_where`), multi-document ACID transactions, GridFS binary storage (`Bytes`), and Change Streams — powered by direct pure-Avant BSON encoding/decoding via [`avant-bson`](https://github.com/avant-lang/bson) with zero mutable shared state.
+Provides a thread-safe `alumna.Service` implementation with full query operator translation, schema index management, conditional atomic updates (`patch_where`), opt-in client-side field level encryption (FLE1), multi-document ACID transactions with automatic transient retries, GridFS binary storage (`Bytes`), and Change Streams — powered by direct pure-Avant BSON encoding/decoding via [`avant-bson`](https://github.com/avant-lang/bson) with zero mutable shared state.
 
 ## Index
 
@@ -12,6 +12,7 @@ Provides a thread-safe `alumna.Service` implementation with full query operator 
 - [CRUD Service & Queries](#crud-service--queries)
 - [Indexes & Unique Constraints](#indexes--unique-constraints)
 - [Conditional Updates (`patch_where`) & `$unset`](#conditional-updates-patch_where--unset)
+- [Client-Side Field Level Encryption (FLE1)](#client-side-field-level-encryption-fle1)
 - [Transactions](#transactions)
 - [GridFS Binary Storage](#gridfs-binary-storage)
 - [Change Streams](#change-streams)
@@ -57,7 +58,7 @@ alumna_mongo = { git = "https://github.com/alumna/mongodb.git" }
 mongo = "source"
 ```
 
-System prerequisite: `libmongoc2` and `libbson2` (`mongo-c-driver >= 2.0`) discoverable via `pkg-config`.
+System prerequisites: `libmongoc2` and `libbson2` (`mongo-c-driver >= 2.0`, built with `libmongocrypt` when using FLE1) discoverable via `pkg-config`.
 
 ## Connecting
 
@@ -74,10 +75,10 @@ URIs are validated before connecting (`mongodb://` or `mongodb+srv://`), and any
 
 ## CRUD Service & Queries
 
-Call `mongo.service(database, collection, schema:, max_limit:)` to build a `MongoService` and `.to_service()` to mount it on `alumna.App`:
+Call `mongo.service(database, collection, schema:, max_limit:, encryption:)` to build a `MongoService` and `.to_service()` to mount it on `alumna.App`:
 
 - **Identity:** Alumna `"id"` maps transparently to MongoDB `"_id"` (`ObjectId`, 24 lowercase hex characters). Incoming `"id"` / `"_id"` fields on `create` and `update` are ignored. Invalid ObjectIds return `404` on `get`/`update`/`patch`/`remove` without hitting the database.
-- **Types:** `String`, `Int` (BSON `$numberLong`), `Float64`, `Bool`, `Nil`, `std.time.Time` (BSON `$date`), `Bytes` (BSON `$binary`), nested `Array(AnyData)`, and nested `Record` round-trip losslessly.
+- **Types:** `String`, `Int` (BSON `$numberLong`), `Float64`, `Bool`, `Nil`, `std.time.Time` (BSON `$date`), `Bytes` (BSON `$binary`), nested `Array(AnyData)`, and nested `Record` round-trip losslessly. External BSON types written by other tools (`UUID` subtype `04`, `Decimal128`, `Regex`, `Timestamp`, `Code`, `Symbol`, `CodeWithScope`, `DbPointer`, `MinKey`, `MaxKey`, `Undefined`) decode cleanly into Alumna `String` / `AnyData` values rather than failing reads.
 - **Query operators:** `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex` (length-capped at 1,024 bytes with `maxTimeMS: 5000` defense-in-depth), `$exists`, `$contains` (escaped literal regex match with `maxTimeMS: 5000`), `$or`, `$sort` (`field:1`, `field:-1`, `id:1`), `$skip`, `$limit` (clamped to `max_limit` when configured; `$limit=0` short-circuits to `[]`), and `$select` (inclusion `name,age` always keeping `_id`, or exclusion `-secret`). Unknown query, sort, or select fields return `400 Bad Request` when a `Schema` is attached.
 
 ## Indexes & Unique Constraints
@@ -92,7 +93,7 @@ Index names are deterministic (`uniq_<collection>_<fields>` / `idx_<collection>_
 
 ## Conditional Updates (`patch_where`) & `$unset`
 
-`patch` executes a single atomic `find_one_and_update` (`returnDocument: "After"`) supporting both `$set` (including schema-validated dotted nested paths) and `$unset` (accepting either an object `{"note": true}` or array `["note"]`, while blocking unsetting `id` or required fields).
+`patch` executes a single atomic `find_one_and_update` (`returnDocument: "After"`) supporting both `$set` (including schema-validated dotted nested paths) and `$unset` (accepting a single field string `"note"`, an object `{"note": true}`, or an array `["note"]`, while blocking unsetting `id` or required fields).
 
 For optimistic concurrency or state-machine transitions, `patch_where(ctx, equals)` adds equality predicates to the `_id` filter in one atomic operation and returns `404` if the document does not exist or any condition fails:
 
@@ -100,42 +101,78 @@ For optimistic concurrency or state-machine transitions, `patch_where(ctx, equal
 updated = users.patch_where(ctx, ["status": "pending"]) else e { return e }
 ```
 
+## Client-Side Field Level Encryption (FLE1)
+
+Opt-in local-KMS FLE1 encrypts configured top-level fields before writing to MongoDB and decrypts them automatically on read using `libmongocrypt` (no `mongo_crypt_v1.so` shared library required; works across standalone, replica set, sharded, and load-balanced topologies):
+
+```avant
+import alumna_mongo { MongoEncryption }
+
+enc = MongoEncryption.create(
+  "encryption.__keyVault",
+  local_master_key_96_bytes,
+  ["ssn": "deterministic", "note": "random"]
+) else e { panic(e.message()) }
+
+users = mongo.service("myapp", "users", schema: user_schema, encryption: enc) else e {
+  panic(e.message())
+}
+```
+
+- **Algorithms:** `"deterministic"` (`AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic`, supports equality `$eq`/`$ne` filters, `$or` groups, and `patch_where` / `patch_where_typed`) and `"random"` (`AEAD_AES_256_CBC_HMAC_SHA_512-Random`, maximum indistinguishability; queries on random fields return `400 Bad Request`).
+- **Key management:** On `mongo.service(..., encryption: enc)`, the adapter reuses an existing data key in `key_vault_namespace` or creates one automatically (or accepts a pre-validated 16-byte base64 `key_id_b64:`).
+- **Safety invariants:** Master key bytes stay private inside `MongoEncryption`, `id`/`_id` and dotted subpaths of encrypted fields are rejected (`400 Bad Request`) across writes, `$unset`, and queries so plaintext can never leak onto disk.
+
 ## Transactions
 
-Multi-document ACID transactions (requires a MongoDB replica set) automatically commit on success and abort on any returned `ServiceError`:
+Multi-document ACID transactions (requires a replica set or sharded cluster) automatically commit on success, abort on any returned `ServiceError`, and retry `TransientTransactionError` and `UnknownTransactionCommitResult` (excluding `MaxTimeMSExpired` code `50`) up to `max_retries` (default `5`):
 
 ```avant
 mongo.transaction((tx): Void | ServiceError {
   acc = tx.insert_one("myapp", "accounts", ["owner": "alice", "balance": 100])?
   id = if v = acc.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
+  _ = tx.update("myapp", "accounts", id, ["owner": "alice", "balance": 100])?
   _ = tx.patch("myapp", "accounts", id, ["balance": 90])?
+  rows = tx.find("myapp", "accounts", ctx)?
+  _ = rows
   nil
 }) else e { return e }
 ```
 
+`MongoTx` supports `insert_one`, `get`, `find`, `update`, `patch`, and `remove`.
+
 ## GridFS Binary Storage
 
-`mongo.gridfs(database, bucket_name: "fs")` provides zero-copy `Bytes` upload and download:
+`mongo.gridfs(database, bucket_name: "fs", chunk_size_bytes: nil)` provides zero-copy `Bytes` upload, download, lookup by filename/revision, rename, and deletion:
 
 ```avant
-gfs = mongo.gridfs("myapp", bucket_name: "uploads") else e { panic(e.message()) }
+gfs = mongo.gridfs("myapp", bucket_name: "uploads", chunk_size_bytes: 261120) else e { panic(e.message()) }
 file_id = gfs.upload_bytes("avatar.png", png_bytes, metadata: ["owner": "alice"]) else e { panic(e.message()) }
 raw = gfs.download_bytes(file_id) else e { panic(e.message()) }
+latest = gfs.download_by_name("avatar.png", revision: -1) else e { panic(e.message()) }
+gfs.rename(file_id, "profile.png") else e { panic(e.message()) }
+_ = gfs.rename_by_name("profile.png", "avatar.png") else e { panic(e.message()) }
 files = gfs.find() else e { panic(e.message()) }
-gfs.delete(file_id) else e { panic(e.message()) }
+_ = gfs.delete_by_name("avatar.png") else e { panic(e.message()) }
 ```
+
+`download_by_name(filename, revision:)` follows the MongoDB GridFS specification (`-1` newest, `-2` second newest, `0` oldest, `1` second oldest).
 
 ## Change Streams
 
-`mongo.watch(database, collection: "", pipeline_json:, opts_json:)` opens a collection-level or database-level Change Stream (requires a replica set):
+`mongo.watch(database, collection: "", pipeline_json:, opts_json:, resume_after_json:, max_await_time_ms:, full_document:)` opens a collection-level or database-level Change Stream (requires a replica set or sharded cluster):
 
 ```avant
-cs = mongo.watch("myapp", "users", opts_json: "{\"maxAwaitTimeMS\": 500}") else e { panic(e.message()) }
+cs = mongo.watch("myapp", "users", max_await_time_ms: 500, full_document: "updateLookup") else e {
+  panic(e.message())
+}
 defer cs.close()
-if ev = cs.next() else e { panic(e.message()) } {
+if ev = cs.next_event() else e { panic(e.message()) } {
   println(ev)
 }
 ```
+
+Use `cs.next_event()` for a decoded Alumna `Record` (`operation_type`, `resume_token`, `document_key`, `document_id`, `full_document`, `ns`), `cs.next()` for raw Extended JSON, and `cs.resume_token()` for the latest resume token.
 
 ## Benchmarks
 
@@ -151,9 +188,9 @@ if ev = cs.next() else e { panic(e.message()) } {
 
 ## Testing & Coverage
 
-- **Tier 1 (Offline unit tests):** `avant test --coverage --coverage-full-lines tests/unit/` runs 345 offline assertions across `bson_bridge.av`, `codec.av`, `query.av`, and `service.av` (via `MongoRunner` and an in-process MongoDB Wire Protocol mock server) with **100% Stmts / 100% Branch / 100% Funcs / 100% Lines** coverage and zero Docker dependency.
-- **Tier 2 (Live MongoDB 8 API tests):** `ALUMNA_MONGO_URI='mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true' avant test --coverage tests/api/` runs 46 live assertions (**70% Stmts / 71% Branch / 89% Funcs / 70% Lines** standalone coverage) exercising full HTTP CRUD on `alumna.App`, queries, indexes, `patch_where`, `patch_where_typed`, transactions, GridFS, and Change Streams.
-- **Tier 3 (Mutation testing):** `avant test --mutate --jobs 8 --mutate-filter /alumna_mongo --mutate-min 90 tests/unit/` (**238/249 killed = 95%**).
+- **Tier 1 (Offline unit tests):** `avant test --coverage --coverage-full-lines tests/unit/` runs 490 offline assertions across all 6 source files (`alumna_mongo.av`, `bson_bridge.av`, `codec.av`, `encryption.av`, `query.av`, `service.av`) via `MongoRunner` and an in-process MongoDB Wire Protocol mock server (exercising real `libmongocrypt` AES-256 FLE1) with **100% Stmts / 100% Branch / 100% Funcs / 100% Lines** coverage and zero Docker dependency.
+- **Tier 2 (Live MongoDB 8 4-topology API tests):** CI runs `tests/api/test_live_mongo_api.av` against a 4-topology MongoDB 8 matrix (`standalone`, `replicaset`, `sharded`, `load-balanced`), exercising 57 live assertions on clustered topologies (**73% Stmts / 76% Branch / 94% Funcs / 74% Lines** standalone coverage) and 54 live assertions on standalone (verifying full CRUD, queries, indexes, `patch_where`, `patch_where_typed`, FLE1 ciphertext on disk, GridFS, transactions, and Change Streams).
+- **Tier 3 (Mutation testing):** `avant test --mutate --jobs 8 --mutate-filter /alumna_mongo --mutate-min 90 tests/unit/` (**305/327 killed = 93%**).
 
 ## License
 
