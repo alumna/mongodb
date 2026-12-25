@@ -258,7 +258,7 @@ jobs:
               wait_until "cfg + sh1 primary" bash -c 'docker exec alumna-cfg mongosh --port 27019 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true && docker exec alumna-sh1 mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" 2>/dev/null | grep -q true'
               docker run -d --rm --name alumna-mongos --network alumna-lb-net \
                 -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
-                "$IMG" mongos --configdb cfg/alumna-cfg:27019 --port 27017 --bind_ip_all
+                "$IMG" mongos --configdb cfg/alumna-cfg:27019 --port 27017 --bind_ip_all --setParameter loadBalancerPort=27020
               wait_until "mongos ping" bash -c 'docker exec alumna-mongos mongosh --port 27017 --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -q 1'
               docker exec alumna-mongos mongosh --port 27017 --quiet --eval 'sh.addShard("sh1/alumna-sh1:27018")'
               cat <<'EOF' > /tmp/haproxy.cfg
@@ -273,8 +273,9 @@ jobs:
             bind *:27098
             default_backend mongo_out
           backend mongo_out
-            server m1 alumna-mongos:27017
+            server m1 alumna-mongos:27020 send-proxy-v2
           EOF
+              chmod 644 /tmp/haproxy.cfg
               docker run -d --rm --name alumna-haproxy --network alumna-lb-net \
                 -p 127.0.0.1:27098:27098 \
                 -v /tmp/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro \
