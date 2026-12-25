@@ -3,6 +3,7 @@
 // $unset, patch_where, ACID transactions (commit + rollback), GridFS Bytes, and Change Streams.
 
 import alumna { App, AppClient, Context, Method, Schema, ServiceError }
+import alumna.query { Op, TypedCondition }
 import alumna.types { AnyData, Record }
 import alumna_mongo
 import mongo
@@ -36,15 +37,22 @@ fn main {
   db_name = "alumna_mongo_api_test"
 
   t.test("Alumna App HTTP CRUD, queries, unique indexes, $unset, and patch_where", () {
-    m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    m = if _ = process.env("ALUMNA_MONGO_URI") {
+      alumna_mongo.from_env("ALUMNA_MONGO_URI") else e { panic("from_env: ${e.message()}") }
+    } else {
+      alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
+    }
     defer m.close()
     t.check(!m.is_closed(), "mongo pool open")
 
     user_schema = Schema.new()
-      .str("email", unique: true)
-      .str("name", min_length: 1)
+      .str("email", unique: true, partial: true)
+      .str("name", min_length: 1, indexed: true)
       .int("age", required: false)
+      .bool("active", required: false)
+      .float("score", required: false)
       .str("note", required: false)
+      .index(["name", "age"], unique: false)
 
     // Use a unique collection name per run so retries start clean
     coll_name = "users_${alumna_mongo.new_oid()}"
@@ -57,8 +65,8 @@ fn main {
     compiled = app.compile() else e { panic("compile: ${e.message()}") }
     client = AppClient.new(compiled)
 
-    // 1. POST /users (201)
-    r1 = client.post("/users", ["email": "alice@example.com", "name": "Alice", "age": 30, "note": "vip"])
+    // 1. POST /users (201) with rich types (bool, float, int, str)
+    r1 = client.post("/users", ["email": "alice@example.com", "name": "Alice", "age": 30, "active": true, "score": 9.5, "note": "vip"])
     t.check(r1.status() == 201, "POST /users 201")
     u1 = r1.json_record() else _ { panic("u1 json") }
     id1 = str_field(u1, "id")
@@ -95,6 +103,28 @@ fn main {
     exc_recs = rf_exc.json_records() else _ { panic("exc json") }
     t.check(exc_recs.size == 1 && str_field(exc_recs[0], "note") == "", "$select=-note excluded note")
 
+    // Simple paginated GET /users?$limit=2&$skip=1 (raw BSON fast path)
+    rf_page = client.get("/users?$limit=2&$skip=1")
+    t.check(rf_page.status() == 200, "GET /users paginated 200")
+    page_recs = rf_page.json_records() else _ { panic("page json") }
+    t.check(page_recs.size == 2, "paginated $limit=2&$skip=1 returns 2 docs")
+
+    // Extended query ops: $or, $contains, $exists, $in, $ne duplicate ops
+    rf_or = client.get("/users?$or[0][name]=Alice&$or[1][age][$gte]=40")
+    t.check(rf_or.status() == 200, "GET /users $or 200")
+    or_recs = rf_or.json_records() else _ { panic("or json") }
+    t.check(or_recs.size == 2, "$or matched Alice and Carol")
+
+    rf_cnt = client.get("/users?name[$contains]=li&note[$exists]=true")
+    t.check(rf_cnt.status() == 200, "GET /users $contains+$exists 200")
+    cnt_recs = rf_cnt.json_records() else _ { panic("cnt json") }
+    t.check(cnt_recs.size == 1 && str_field(cnt_recs[0], "name") == "Alice", "$contains + $exists matched Alice")
+
+    rf_dup = client.get("/users?age[$ne]=25&age[$ne]=40")
+    t.check(rf_dup.status() == 200, "GET /users duplicate $ne 200")
+    dup_recs = rf_dup.json_records() else _ { panic("dup json") }
+    t.check(dup_recs.size == 1 && str_field(dup_recs[0], "name") == "Alice", "duplicate $ne matched Alice")
+
     // $limit=0 returns [] (never unlimited!)
     rf0 = client.get("/users?$limit=0")
     t.check(rf0.status() == 200, "GET /users?$limit=0 200")
@@ -107,14 +137,17 @@ fn main {
     uu = ru.json_record() else _ { panic("uu json") }
     t.check(str_field(uu, "name") == "Alice Updated" && int_field(uu, "age") == 31, "PUT updated record")
 
-    // 5. PATCH /users/:id with $unset
+    // 5. PATCH /users/:id with $unset + empty no-op PATCH
     unset_map: Record = ["note": true]
     rp = client.patch("/users/${id1}", ["age": 32, "$unset": unset_map])
     t.check(rp.status() == 200, "PATCH /users/:id 200")
     up = rp.json_record() else _ { panic("up json") }
     t.check(int_field(up, "age") == 32 && str_field(up, "note") == "", "PATCH updated age and $unset note")
 
-    // 6. patch_where conditional atomic update
+    rp_noop = client.patch("/users/${id1}", Hash(String, AnyData).new())
+    t.check(rp_noop.status() == 200, "empty PATCH /users/:id 200")
+
+    // 6. patch_where and patch_where_typed conditional atomic updates
     pw_ctx = Context.new("/users/${id1}", Method.patch, id: id1)
     pw_ctx.data = ["age": 33]
     pw_ok = msvc.patch_where(pw_ctx, ["age": 32]) else e { panic("pw ok: ${e.message()}") }
@@ -124,6 +157,21 @@ fn main {
       else { 0 }
     }
     t.check(pw_miss == 404, "patch_where returns 404 when condition misses")
+
+    conds = Hash(String, Array(TypedCondition)).new()
+    conds["age"] = [TypedCondition { op: Op.eq, val: 33 }]
+    pw_ctx2 = Context.new("/users/${id1}", Method.patch, id: id1)
+    pw_ctx2.data = ["age": 34]
+    pwt_ok = switch msvc.patch_where_typed(pw_ctx2, conds) {
+      case r: Record { int_field(r, "age") == 34 }
+      else { false }
+    }
+    t.check(pwt_ok, "patch_where_typed succeeds when condition matches")
+    pwt_miss = switch msvc.patch_where_typed(pw_ctx2, conds) {
+      case nil { true }
+      else { false }
+    }
+    t.check(pwt_miss, "patch_where_typed returns nil when condition misses on existing doc")
 
     // 7. DELETE /users/:id (204) then 404
     t.check(client.delete("/users/${id1}").status() == 204, "DELETE /users/:id 204")
@@ -153,6 +201,8 @@ fn main {
       }
       got = tx.get(db_name, tx_coll, id)?
       if _ = got { } else { return ServiceError.internal("missing in tx") }
+      tmp = tx.insert_one(db_name, tx_coll, ["tag": "ephemeral"])?
+      tx.remove(db_name, tx_coll, str_field(tmp, "id"))?
       nil
     }) else e { panic("tx commit: ${e.message()}") }
 
@@ -187,17 +237,24 @@ fn main {
     listed = gfs.find() else e { panic("gfs find: ${e.message()}") }
     t.check(listed.size == 1, "GridFS find lists 1 file")
     gfs.delete(file_id) else e { panic("gfs delete: ${e.message()}") }
+    del_again = switch gfs.delete(file_id) {
+      case e: ServiceError { e.status }
+      else { 0 }
+    }
+    t.check(del_again == 404, "GridFS second delete -> 404")
     dl_after = switch gfs.download_bytes(file_id) {
       case e: ServiceError { e.status }
       else { 0 }
     }
     t.check(dl_after == 404, "GridFS download after delete -> 404")
 
-    // Change Stream on collection
+    // Change Stream on collection + database-level watch + resume_token
     cs_coll = "cs_${alumna_mongo.new_oid()}"
     cs_svc = m.service(db_name, cs_coll) else e { panic(e.message()) }
     cs = m.watch(db_name, cs_coll, opts_json: "{\"maxAwaitTimeMS\": 500}") else e { panic("watch: ${e.message()}") }
     defer cs.close()
+    cs_db = m.watch(db_name, opts_json: "{\"maxAwaitTimeMS\": 200}") else e { panic("db watch: ${e.message()}") }
+    defer cs_db.close()
 
     ins_ctx = Context.new("/cs", Method.create)
     ins_ctx.data = ["hello": "stream"]
@@ -217,6 +274,8 @@ fn main {
       }
     }
     t.check(got_ev, "ChangeStream observed live insert event")
+    t.check(!cs.resume_token().is_nil(), "ChangeStream resume_token populated")
+    cs_db.close()
     cs.close()
     t.check(cs.is_closed(), "MongoChangeStream.close releases stream and pooled client")
     nil

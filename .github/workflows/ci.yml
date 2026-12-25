@@ -36,8 +36,9 @@ jobs:
         if: steps.cache-mongoc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz \
-            | tar -xz -C /tmp
+          curl -fsSL https://github.com/mongodb/mongo-c-driver/releases/download/2.2.2/mongo-c-driver-2.2.2.tar.gz -o /tmp/mongo-c-driver.tar.gz
+          echo "4012109159c877b9784b9f34e204f7ab9615400bb099e6a37099c6bdb0bd6556  /tmp/mongo-c-driver.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mongo-c-driver.tar.gz -C /tmp
           cmake -S /tmp/mongo-c-driver-2.2.2 -B /tmp/mongoc-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local/mongoc2 \
@@ -45,18 +46,21 @@ jobs:
             -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_MONGOC=ON -DENABLE_BSON=ON
           cmake --build /tmp/mongoc-build -j"$(nproc)"
           sudo cmake --install /tmp/mongoc-build
-          rm -rf /tmp/mongo-c-driver-2.2.2 /tmp/mongoc-build
+          rm -rf /tmp/mongo-c-driver.tar.gz /tmp/mongo-c-driver-2.2.2 /tmp/mongoc-build
 
       - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
         run: |
           echo "PKG_CONFIG_PATH=/usr/local/mongoc2/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/usr/local/mongoc2/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Install Avant
+      - name: Install Avant v0.86.0
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.avant"
-          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
-            | tar -xz -C "$HOME/.avant" --strip-components=1
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          echo "80e7721134ae13515b51f1c61ff97973faa6c40be3f88af82a05dc67574b762f  /tmp/avant.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          rm -f /tmp/avant.tar.gz
           echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Fetch dependencies
@@ -69,6 +73,9 @@ jobs:
         run: |
           avant test --coverage --junit junit-unit.xml tests/unit/
           cp coverage/lcov.info coverage/unit.lcov
+
+      - name: Mutation testing gate
+        run: avant test --mutate --jobs 4 --mutate-filter /alumna_mongo --mutate-min 90 tests/unit/
 
       - name: Start MongoDB 8 replica set
         run: |

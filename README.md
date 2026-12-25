@@ -78,7 +78,7 @@ Call `mongo.service(database, collection, schema:, max_limit:)` to build a `Mong
 
 - **Identity:** Alumna `"id"` maps transparently to MongoDB `"_id"` (`ObjectId`, 24 lowercase hex characters). Incoming `"id"` / `"_id"` fields on `create` and `update` are ignored. Invalid ObjectIds return `404` on `get`/`update`/`patch`/`remove` without hitting the database.
 - **Types:** `String`, `Int` (BSON `$numberLong`), `Float64`, `Bool`, `Nil`, `std.time.Time` (BSON `$date`), `Bytes` (BSON `$binary`), nested `Array(AnyData)`, and nested `Record` round-trip losslessly.
-- **Query operators:** `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$sort` (`field:1`, `field:-1`, `id:1`), `$skip`, `$limit` (clamped to `max_limit` when configured), and `$select` (inclusion `name,age` always keeping `_id`, or exclusion `-secret`). Unknown query, sort, or select fields return `400 Bad Request` when a `Schema` is attached.
+- **Query operators:** `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex` (length-capped at 1,024 bytes with `maxTimeMS: 5000` defense-in-depth), `$exists`, `$contains` (escaped literal regex match with `maxTimeMS: 5000`), `$or`, `$sort` (`field:1`, `field:-1`, `id:1`), `$skip`, `$limit` (clamped to `max_limit` when configured; `$limit=0` short-circuits to `[]`), and `$select` (inclusion `name,age` always keeping `_id`, or exclusion `-secret`). Unknown query, sort, or select fields return `400 Bad Request` when a `Schema` is attached.
 
 ## Indexes & Unique Constraints
 
@@ -139,20 +139,21 @@ if ev = cs.next() else e { panic(e.message()) } {
 
 ## Benchmarks
 
-3-round median release build (`avant compile --release --cpu=native`) against local Docker MongoDB 8 (`rs0`, loopback):
+3-round median release build (`avant compile bench/bench_alumna_mongo.av --release --cpu=native`, Avant `v0.86.0`) against local Docker MongoDB 8 (`rs0`, loopback), peak RSS **17.6 MiB** (`18,072 KiB`):
 
 | Workload | Throughput (ops/s) | Notes |
 | --- | --- | --- |
-| `create` (single-thread) | **208 ops/s** | Direct pure-Avant BSON `Bytes` (`avant-bson`) + journaled `rs0` `w:majority` `insert_one_bson` |
-| `get` (single-thread) | **3,490 ops/s** | Direct `_id` BSON `ObjectId` filter + zero-copy `BsonIter` decode (+7.8% vs Extended JSON) |
-| `patch` (single-thread) | **204 ops/s** | Single-RTT atomic `find_one_and_update` (`returnDocument: "After"`) |
-| `mt8_get` (8 threads) | **18,099 ops/s** | Shared `const class MongoService` over `mongo.Pool` (**5.2×** 1T scaling) |
+| `create` (single-thread) | **241 ops/s** | Direct pure-Avant BSON `Bytes` (`avant-bson`) + journaled `rs0` `w:majority` `insert_one_bson` |
+| `get` (single-thread) | **3,636 ops/s** | Direct `_id` BSON `ObjectId` filter + zero-copy `BsonIter` decode |
+| `find50` (single-thread) | **1,470 ops/s** | 50-doc paginated `find_bson` + zero-copy `BsonIter` decode (**73,500 docs/s**) |
+| `patch` (single-thread) | **217 ops/s** | Single-RTT atomic `find_one_and_update_bson` (`returnDocument: "After"`) |
+| `mt8_get` (8 threads) | **19,417 ops/s** | Shared `const class MongoService` over `mongo.Pool` (**5.3×** 1T scaling) |
 
 ## Testing & Coverage
 
-- **Tier 1 (Offline unit tests):** `avant test --coverage tests/unit/` tests `codec.av`, `query.av`, and `service.av` (via `MongoRunner`) with zero Docker dependency.
-- **Tier 2 (Live MongoDB 8 API tests):** `ALUMNA_MONGO_URI='mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true' avant test tests/api/` exercises full HTTP CRUD on `alumna.App`, queries, indexes, `patch_where`, transactions, GridFS, and Change Streams.
-- **Tier 3 (Mutation testing):** `avant test --mutate --jobs 8 tests/unit/test_codec.av tests/unit/test_query.av`.
+- **Tier 1 (Offline unit tests):** `avant test --coverage --coverage-full-lines tests/unit/` runs 345 offline assertions across `bson_bridge.av`, `codec.av`, `query.av`, and `service.av` (via `MongoRunner` and an in-process MongoDB Wire Protocol mock server) with **100% Stmts / 100% Branch / 100% Funcs / 100% Lines** coverage and zero Docker dependency.
+- **Tier 2 (Live MongoDB 8 API tests):** `ALUMNA_MONGO_URI='mongodb://127.0.0.1:27098/?replicaSet=rs0&directConnection=true' avant test --coverage tests/api/` runs 46 live assertions (**70% Stmts / 71% Branch / 89% Funcs / 70% Lines** standalone coverage) exercising full HTTP CRUD on `alumna.App`, queries, indexes, `patch_where`, `patch_where_typed`, transactions, GridFS, and Change Streams.
+- **Tier 3 (Mutation testing):** `avant test --mutate --jobs 8 --mutate-filter /alumna_mongo --mutate-min 90 tests/unit/` (**238/249 killed = 95%**).
 
 ## License
 

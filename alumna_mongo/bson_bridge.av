@@ -24,6 +24,7 @@ import bson {
   type_oid,
   type_string
 }
+import std.hex
 import std.time
 
 const max_bson_depth = 128
@@ -44,9 +45,6 @@ fn write_any_to_bson(w: BsonWriter, key: String, val: AnyData, depth: Int = 0): 
     return ServiceError.bad_request("BSON maximum nesting depth exceeded")
   }
   switch val {
-    case nil {
-      w.write_null(key) else e { return ServiceError.bad_request(e.message()) }
-    }
     case b: Bool {
       w.write_bool(key, b) else e { return ServiceError.bad_request(e.message()) }
     }
@@ -79,7 +77,7 @@ fn write_any_to_bson(w: BsonWriter, key: String, val: AnyData, depth: Int = 0): 
       for i, item in arr {
         write_any_to_bson(w, "${i}", item, depth + 1)?
       }
-      w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+      _ = w.end_doc(st)
     }
     case h: Hash(String, AnyData) {
       validate_bson_key(key)?
@@ -90,7 +88,10 @@ fn write_any_to_bson(w: BsonWriter, key: String, val: AnyData, depth: Int = 0): 
       for k, v in h {
         write_any_to_bson(w, k, v, depth + 1)?
       }
-      w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+      _ = w.end_doc(st)
+    }
+    else {
+      w.write_null(key) else e { return ServiceError.bad_request(e.message()) }
     }
   }
 }
@@ -99,8 +100,8 @@ pub fn encode_oid_filter_bson(oid_hex: String): Bytes | ServiceError {
   oid = ObjectId.parse(oid_hex) else e { return ServiceError.bad_request(e.message()) }
   w = BsonWriter.new(24)
   st = w.begin_doc()
-  w.write_oid("_id", oid) else e { return ServiceError.bad_request(e.message()) }
-  w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+  _ = w.write_oid("_id", oid)
+  _ = w.end_doc(st)
   w.to_bytes()
 }
 
@@ -115,18 +116,79 @@ pub fn encode_session_opts_bson(session_id: Int): Bytes {
   w.to_bytes()
 }
 
+pub fn encode_find_and_modify_after_opts_bson(session_id: Int): Bytes {
+  w = BsonWriter.new(48)
+  st = w.begin_doc()
+  _ = w.write_string("returnDocument", "After")
+  if session_id > 0 {
+    _ = w.write_int64("$sessionId", session_id)
+  }
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+pub fn encode_simple_find_opts_bson(limit: Int?, skip: Int?, session_id: Int): Bytes {
+  has_lim = !limit.is_nil()
+  has_skip = if sk = skip { sk > 0 } else { false }
+  if !has_lim && !has_skip && session_id <= 0 {
+    return "".bytes
+  }
+  w = BsonWriter.new(64)
+  st = w.begin_doc()
+  if lim = limit {
+    _ = w.write_int64("limit", lim)
+  }
+  if sk = skip {
+    if sk > 0 {
+      _ = w.write_int64("skip", sk)
+    }
+  }
+  if session_id > 0 {
+    _ = w.write_int64("$sessionId", session_id)
+  }
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+pub fn encode_update_doc_bson(set_fields: Record, unset_paths: Array(String)): Bytes | ServiceError {
+  w = BsonWriter.new(128)
+  st = w.begin_doc()
+  if set_fields.size > 0 {
+    w.buf.push_byte(type_document)
+    w.buf.push_str("$set")
+    w.buf.push_byte(0)
+    sst = w.begin_doc()
+    for k, v in set_fields {
+      write_any_to_bson(w, k, v)?
+    }
+    _ = w.end_doc(sst)
+  }
+  if unset_paths.size > 0 {
+    w.buf.push_byte(type_document)
+    w.buf.push_str("$unset")
+    w.buf.push_byte(0)
+    ust = w.begin_doc()
+    for path in unset_paths {
+      w.write_string(path, "") else e { return ServiceError.bad_request(e.message()) }
+    }
+    _ = w.end_doc(ust)
+  }
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
 pub fn encode_record_bson(oid_hex: String, data: Record): Bytes | ServiceError {
   oid = ObjectId.parse(oid_hex) else e { return ServiceError.bad_request(e.message()) }
   w = BsonWriter.new(128)
   st = w.begin_doc()
-  w.write_oid("_id", oid) else e { return ServiceError.bad_request(e.message()) }
+  _ = w.write_oid("_id", oid)
   for k, v in data {
     if k == "id" || k == "_id" {
       continue
     }
     write_any_to_bson(w, k, v)?
   }
-  w.end_doc(st) else e { return ServiceError.bad_request(e.message()) }
+  _ = w.end_doc(st)
   w.to_bytes()
 }
 
@@ -193,23 +255,18 @@ pub fn decode_record_bson(raw: Bytes): Record | ServiceError {
     }
     val: AnyData = nil
     if it.tag == type_oid {
-      o = it.read_oid() else e { return ServiceError.internal(e.message()) }
-      val = o.to_hex()
+      val = hex.encode(raw.slice(it.val_pos, it.val_pos + 12))
     } else if it.tag == type_string {
       s = it.read_str() else e { return ServiceError.internal(e.message()) }
       val = s
     } else if it.tag == type_int32 {
-      n = it.read_i32() else e { return ServiceError.internal(e.message()) }
-      val = n
+      val = raw.read_i32_le(it.val_pos)
     } else if it.tag == type_int64 {
-      n = it.read_i64() else e { return ServiceError.internal(e.message()) }
-      val = n
+      val = raw.read_i64_le(it.val_pos)
     } else if it.tag == type_double {
-      f = it.read_f64() else e { return ServiceError.internal(e.message()) }
-      val = f
+      val = raw.read_f64_le(it.val_pos)
     } else if it.tag == type_bool {
-      b = it.read_bool() else e { return ServiceError.internal(e.message()) }
-      val = b
+      val = raw[it.val_pos] == 1
     } else if it.tag == type_null {
       val = nil
     } else {
@@ -242,10 +299,10 @@ pub fn extract_bson_count(reply_bson: Bytes, key: String): Int {
     k = it.key() else _ { return 0 }
     if k == key {
       if it.tag == type_int32 {
-        return it.read_i32() else _ { 0 }
+        return reply_bson.read_i32_le(it.val_pos)
       }
       if it.tag == type_int64 {
-        return it.read_i64() else _ { 0 }
+        return reply_bson.read_i64_le(it.val_pos)
       }
     }
   }

@@ -8,8 +8,8 @@ rev = "49833ed1801e69cb98bd9b991a0d628002758e1d"
 
 [[package]]
 name = "mongo"
-source = "git+https://github.com/avant-lang/mongodb.git#b55309f1d20e4c29d9aa6660672bd3d6d9383527"
-rev = "b55309f1d20e4c29d9aa6660672bd3d6d9383527"
+source = "git+https://github.com/avant-lang/mongodb.git#54d363d48508ed3847c0cd390cff11183676c2d9"
+rev = "54d363d48508ed3847c0cd390cff11183676c2d9"
 
 [[package]]
 name = "bson"

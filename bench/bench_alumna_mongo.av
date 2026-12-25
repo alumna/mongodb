@@ -1,7 +1,7 @@
 // Release benchmark for alumna_mongo against live MongoDB 8 (rs0):
 // create, get, find, patch, and 8-thread concurrent get.
 
-import alumna { Context, Method, Schema, ServiceError }
+import alumna { Context, Method, ParamsView, Schema, ServiceError }
 import alumna_mongo
 import std.process
 import std.time
@@ -45,6 +45,16 @@ fn main {
   dt_get = time.now().diff_ms(t1)
   get_ops = if dt_get > 0 { n_ops * 1000 / dt_get } else { 0 }
 
+  // 2b. find50 (500 paginated 50-doc queries = 25,000 decoded docs)
+  n_find = 500
+  t1f = time.now()
+  for i in 0..n_find {
+    ctx = Context.new("/items", Method.find, params: ParamsView.new([("$limit", "50"), ("$skip", "${(i * 3) % 1900}")]))
+    _ = svc.find(ctx) else e { panic(e.message()) }
+  }
+  dt_find = time.now().diff_ms(t1f)
+  find_ops = if dt_find > 0 { n_find * 1000 / dt_find } else { 0 }
+
   // 3. patch
   t2 = time.now()
   for i in 0..n_ops {
@@ -81,5 +91,5 @@ fn main {
   dt_mt = time.now().diff_ms(t3)
   mt8_ops = if dt_mt > 0 { total_mt * 1000 / dt_mt } else { 0 }
 
-  print("create=${create_ops} ops/s (${dt_create}ms) | get=${get_ops} ops/s (${dt_get}ms) | patch=${patch_ops} ops/s (${dt_patch}ms) | mt8_get=${mt8_ops} ops/s (${dt_mt}ms)\n")
+  print("create=${create_ops} ops/s (${dt_create}ms) | get=${get_ops} ops/s (${dt_get}ms) | find50=${find_ops} ops/s (${dt_find}ms) | patch=${patch_ops} ops/s (${dt_patch}ms) | mt8_get=${mt8_ops} ops/s (${dt_mt}ms)\n")
 }

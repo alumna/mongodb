@@ -5,6 +5,7 @@ import alumna.types { AnyData, Record }
 import alumna_mongo.codec {
   decode_doc_json,
   decode_docs_json,
+  decode_extjson_any,
   decode_find_and_modify_value,
   encode_document,
   encode_eq_filter,
@@ -20,6 +21,7 @@ import alumna_mongo.codec {
   sanitize_error,
   validate_uri
 }
+import std.hex
 import std.testing
 import std.time
 
@@ -36,6 +38,7 @@ fn main {
   t.test("ObjectId validation and generation", () {
     t.check(is_valid_oid("507f1f77bcf86cd799439011"), "lowercase hex valid")
     t.check(is_valid_oid("507F1F77BCF86CD799439011"), "uppercase hex valid")
+    t.check(is_valid_oid("AAAA1f77bcf86cd799439011"), "uppercase A boundary valid")
     t.check(!is_valid_oid(""), "empty invalid")
     t.check(!is_valid_oid("507f1f77bcf86cd79943901"), "23 chars invalid")
     t.check(!is_valid_oid("507f1f77bcf86cd7994390111"), "25 chars invalid")
@@ -43,7 +46,12 @@ fn main {
     oid1 = new_oid()
     oid2 = new_oid()
     t.check(is_valid_oid(oid1) && is_valid_oid(oid2) && oid1 != oid2, "new_oid generates distinct valid 24-hex ids")
-    t.check(normalize_oid("507F1F77BCF86CD799439011") == "507f1f77bcf86cd799439011", "normalize_oid lowercases hex")
+    // Verify timestamp prefix is unix seconds (not multiplied)
+    now_sec = time.now().unix_ms() / 1000
+    oid_ts_bs = std.hex.decode(oid1[0..8]) else _ { "".bytes }
+    oid_sec = ((oid_ts_bs[0] & 255) << 24) | ((oid_ts_bs[1] & 255) << 16) | ((oid_ts_bs[2] & 255) << 8) | (oid_ts_bs[3] & 255)
+    t.check(oid_sec >= now_sec - 60 && oid_sec <= now_sec + 60, "new_oid timestamp prefix is unix seconds")
+    t.check(normalize_oid("AAAA507F1F77BCF86CD79943") == "aaaa507f1f77bcf86cd79943", "normalize_oid lowercases A..F")
     t.check(encode_oid_filter("507F1F77BCF86CD799439011") == "{\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"}}", "encode_oid_filter normalizes")
     if _ = encode_document("not-valid", ["a": 1]) {
       t.check(false, "encode_document invalid oid must fail")
@@ -51,8 +59,13 @@ fn main {
       t.check(true, "encode_document rejects invalid oid")
     }
     nested_op: Record = ["$ne": "archived"]
-    eq_f = encode_eq_filter(oid1, ["status": nested_op]) else e { panic(e.message()) }
-    t.check(eq_f.contains("\"status\":{\"$eq\":{\"$ne\":\"archived\"}}"), "encode_eq_filter wraps nested operators in $eq")
+    eq_f = encode_eq_filter(oid1, ["id": "skip", "_id": "skip2", "status": nested_op]) else e { panic(e.message()) }
+    t.check(eq_f.contains("\"status\":{\"$eq\":{\"$ne\":\"archived\"}}") && !eq_f.contains("skip"), "encode_eq_filter wraps nested operators in $eq")
+    if _ = encode_eq_filter("bad-oid", ["a": 1]) {
+      t.check(false, "encode_eq_filter invalid oid must fail")
+    } else _ {
+      t.check(true, "encode_eq_filter rejects invalid oid")
+    }
     both_id = decode_doc_json("{\"id\":\"fake\",\"_id\":{\"$oid\":\"507f1f77bcf86cd799439011\"}}") else e { panic(e.message()) }
     real_id = if v = both_id.get("id") { switch v { case s: String { s } else { "" } } } else { "" }
     t.check(real_id == "507f1f77bcf86cd799439011", "_id always takes precedence over literal id")
@@ -68,6 +81,7 @@ fn main {
       "mongodb://",
       "mongodb+srv://",
       "mongodb://u:p@",
+      "mongodb://@:27017",
       "mongodb:///db",
       "mongodb://:27017",
       "mongodb://host:27017 ",
@@ -88,6 +102,16 @@ fn main {
     t.check(sanitize_error("err mongodb://u:p@ss@host:27017/db") == "err mongodb://***@host:27017/db", "@ in password")
     t.check(sanitize_error("a http://ok/1 b mongodb+srv://u:pw@c.net/db x@y") == "a http://ok/1 b mongodb+srv://***@c.net/db x@y", "second URL + trailing email")
     t.check(sanitize_error("mongodb://host:27017/path@foo") == "mongodb://host:27017/path@foo", "@ after slash")
+    t.check(sanitize_error("mongodb://u:p1@h1:27017,mongodb://u:p2@h2:27017") == "mongodb://***@h1:27017,mongodb://***@h2:27017", "comma-separated URLs redacted")
+    t.check(sanitize_error("err mongodb://admin:p,ss@127.0.0.1:27017") == "err mongodb://***@127.0.0.1:27017", "comma in password redacted")
+    t.check(sanitize_error("mongodb://h1:27017,mongodb://u:p2@h2:27017") == "mongodb://h1:27017,mongodb://***@h2:27017", "comma after no-auth URL preserves first host and redacts second")
+    t.check(sanitize_error("mongodb://u:p,1@h1,mongodb://u:p2@h2") == "mongodb://***@h1,mongodb://***@h2", "comma in password followed by second URL redacted")
+    t.check(sanitize_error("\"mongodb://u:p@h1:27017\" 'mongodb://u:p@h2:27017'") == "\"mongodb://***@h1:27017\" 'mongodb://***@h2:27017'", "quoted URLs redacted")
+    t.check(sanitize_error("mongodb://u:p@h1?x=1#y") == "mongodb://***@h1?x=1#y", "query/fragment boundaries")
+    t.check(sanitize_error("mongodb://@host:27017") == "mongodb://***@host:27017", "empty userinfo @ at after")
+    t.check(sanitize_error("mongodb://u:p@h1 a@b") == "mongodb://***@h1 a@b", "space stops authority scan")
+    t.check(sanitize_error("mongodb://u:p@h :/") == "mongodb://***@h :/", "trailing :/ does not overrun")
+    t.check(sanitize_error("://u:p@host") == "://***@host", "scheme sep at index 0 redacted")
     nil
   })
 
@@ -95,9 +119,14 @@ fn main {
     names = Hash(String, String).new()
     names["uniq_users_email"] = "email"
 
+    t.check((index_name_from_err("short") ?? "") == "", "short error returns nil")
+    t.check((index_name_from_err(" index: ") ?? "") == "", "exact marker length returns nil")
+    t.check((index_name_from_err("E11000 index:   ")).is_nil(), "whitespace-only index name returns nil")
+
     t.check((index_name_from_err("E11000 duplicate key error collection: app.users index: uniq_users_email dup key: { email: \"a\" }") ?? "") == "uniq_users_email", "extract index name with dup key")
     t.check((index_name_from_err("E11000 index: uniq_users_email ") ?? "") == "uniq_users_email", "extract index name with space")
     t.check((index_name_from_err("E11000 index: uniq_users_email") ?? "") == "uniq_users_email", "extract index name at end")
+    t.check((index_name_from_err(" index: a") ?? "") == "a", "extract 1-char index name")
     no_idx = if _ = index_name_from_err("E11000 index: ") { false } else { true }
     t.check(no_idx, "trailing empty index name returns nil")
 
@@ -121,7 +150,7 @@ fn main {
   t.test("Extended JSON encode/decode round-trip for all AnyData types", () {
     ts = time.from_unix_ms(1700000000123)
     raw_bytes = "hello\u{0}bin".bytes
-    nested: Record = ["k": "v"]
+    nested: Record = ["k": "v", "k2": false]
     arr: Array(AnyData) = [1, true, "x", nil]
     doc: Record = [
       "id": "ignored",
@@ -169,14 +198,24 @@ fn main {
       t.check(true, "NaN rejected")
     }
 
-    // Update doc encoding ($set + $unset)
+    // Update doc encoding ($set + $unset, $unset-only)
     upd = encode_update_doc(["name": "Bob", "age": 31], ["note", "old"]) else e { panic("upd: ${e.message()}") }
     t.check(upd.contains("\"$set\":{") && upd.contains("\"$unset\":{\"note\":\"\",\"old\":\"\"}"), "update doc has $set and $unset")
+    upd_u = encode_update_doc(Hash(String, AnyData).new(), ["note"]) else e { panic("upd_u: ${e.message()}") }
+    t.check(upd_u == "{\"$unset\":{\"note\":\"\"}}", "unset-only update doc")
+    upd_s = encode_update_doc(["name": "Bob"], []) else e { panic("upd_s: ${e.message()}") }
+    t.check(upd_s == "{\"$set\":{\"name\":\"Bob\"}}", "set-only update doc omits $unset")
+
+    // Non-matching Extended JSON shapes fall through cleanly as plain Records
+    plain_ej = decode_doc_json("{\"a\":{\"$date\":123},\"b\":{\"$binary\":123},\"c\":{\"$numberInt\":\"nope\"},\"d\":{\"$numberLong\":\"nope\"},\"e\":{\"$numberDouble\":\"nope\"},\"f\":{\"$oid\":9}}") else e { panic(e.message()) }
+    t.check(plain_ej.size == 6, "malformed extjson wrappers preserved as plain records")
 
     // Reply helpers
     t.check(extract_reply_count("{\"matchedCount\":{\"$numberInt\":\"1\"}}", "matchedCount") == 1, "extract $numberInt count")
     t.check(extract_reply_count("{\"deletedCount\":{\"$numberLong\":\"2\"}}", "deletedCount") == 2, "extract $numberLong count")
     t.check(extract_reply_count("{\"n\":3}", "n") == 3, "extract plain int count")
+    t.check(extract_reply_count("{\"n\":\"str\"}", "n") == 0, "string reply count -> 0")
+    t.check(extract_reply_count("{\"n\":{}}", "n") == 0, "empty obj reply count -> 0")
     t.check(extract_reply_count("bad json", "n") == 0, "invalid reply count -> 0")
 
     fam_ok = switch decode_find_and_modify_value("{\"value\":{\"_id\":{\"$oid\":\"${oid}\"},\"a\":1},\"ok\":1}") {
@@ -189,6 +228,8 @@ fn main {
       else { false }
     }
     t.check(fam_nil, "find_and_modify null value -> nil")
+    if _ = decode_find_and_modify_value("not json") { t.check(false, "bad fam json") } else _ { t.check(true, "bad fam json rejected") }
+    if _ = decode_find_and_modify_value("{\"value\":123}") { t.check(false, "bad fam value") } else _ { t.check(true, "non-object fam value rejected") }
 
     up_id = extract_uploaded_id("{\"_id\":{\"$oid\":\"${oid}\"}}") else e { panic(e.message()) }
     t.check(up_id == oid, "extract_uploaded_id exact")
@@ -198,6 +239,30 @@ fn main {
     if _ = decode_docs_json("{}") { t.check(false, "non-array json") } else _ { t.check(true, "non-array json rejected") }
     if _ = decode_doc_json("{\"b\":{\"$binary\":{\"base64\":\"!!!\",\"subType\":\"00\"}}}") { t.check(false, "bad b64") } else _ { t.check(true, "bad base64 rejected") }
     if _ = extract_uploaded_id("{}") { t.check(false, "missing _id") } else _ { t.check(true, "missing upload _id rejected") }
+
+    // Nesting depth cap (128 ok, 129 rejected) and NUL / invalid UTF-8 key validation
+    deep_h127: Record = ["leaf": 1]
+    for _i in 0..127 {
+      w: Record = ["n": deep_h127]
+      deep_h127 = w
+    }
+    deep_h: Record = ["n": deep_h127]
+    _ = encode_document(nil, deep_h) else e { panic("extjson depth 128 should pass: ${e.message()}") }
+    t.check(true, "extjson encode depth 128 accepted")
+    too_deep_h: Record = ["n": deep_h]
+    if _ = encode_document(nil, too_deep_h) { t.check(false, "extjson hash depth > 128") } else _ { t.check(true, "extjson hash depth > 128 rejected") }
+    deep_a: Array(AnyData) = [deep_h]
+    if _ = encode_document(nil, ["a": deep_a]) { t.check(false, "extjson arr depth > 128") } else _ { t.check(true, "extjson arr depth > 128 rejected") }
+    _ = decode_extjson_any(deep_h127) else e { panic("decode extjson depth 128 should pass: ${e.message()}") }
+    t.check(true, "decode extjson depth 128 accepted")
+    if _ = decode_extjson_any(deep_h) { t.check(false, "decode extjson hash depth > 128") } else _ { t.check(true, "decode extjson hash depth > 128 rejected") }
+    if _ = decode_extjson_any(deep_a) { t.check(false, "decode extjson arr depth > 128") } else _ { t.check(true, "decode extjson arr depth > 128 rejected") }
+
+    bad_u = Buf.new(2)
+    bad_u.push_byte(255)
+    bad_utf8 = bad_u.to_s()
+    if _ = encode_document(nil, ["a\u{0}b": 1]) { t.check(false, "extjson NUL key") } else _ { t.check(true, "extjson NUL key rejected") }
+    if _ = encode_document(nil, [bad_utf8: 1]) { t.check(false, "extjson bad UTF-8 key") } else _ { t.check(true, "extjson bad UTF-8 key rejected") }
     nil
   })
 

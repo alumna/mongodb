@@ -156,6 +156,38 @@ fn escape_regex_literal(s: String): String {
   buf.to_s()
 }
 
+const max_regex_len = 1024
+const regex_max_time_ms = 5000
+
+fn is_hash_any(v: AnyData): Bool {
+  switch v {
+    case Hash(String, AnyData) { true }
+    else { false }
+  }
+}
+
+fn has_regex_query(q: Query): Bool {
+  for _f, conds in q.filters {
+    _ = _f
+    for c in conds {
+      if c.op == Op.regex_op || c.op == Op.contains_op {
+        return true
+      }
+    }
+  }
+  for grp in q.or_groups {
+    for _f, conds in grp {
+      _ = _f
+      for c in conds {
+        if c.op == Op.regex_op || c.op == Op.contains_op {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
 fn write_condition_pair(buf: Buf, c: TypedCondition, is_id: Bool): Void | ServiceError {
   if c.op == Op.contains_op {
     switch c.val {
@@ -177,6 +209,9 @@ fn write_condition_pair(buf: Buf, c: TypedCondition, is_id: Bool): Void | Servic
   if c.op == Op.regex_op {
     switch c.val {
       case s: String {
+        if s.size > max_regex_len {
+          return ServiceError.bad_request("$regex pattern exceeds maximum length")
+        }
         if has_nul_byte(s) {
           return ServiceError.bad_request("$regex pattern cannot contain NUL byte")
         }
@@ -241,7 +276,7 @@ pub fn build_filter_json(
     mongo_field = if is_id { "_id" } else { field }
     write_json_str(buf, mongo_field)?
     buf.push_byte(58) // ':'
-    if conds.size == 1 && conds[0].op == Op.eq {
+    if conds.size == 1 && conds[0].op == Op.eq && !is_hash_any(conds[0].val) {
       write_operand(buf, conds[0].val, is_id)?
     } else {
       buf.push_byte(123) // '{'
@@ -405,6 +440,14 @@ pub fn build_find_opts_json(
       buf.push_byte(44) // ','
     }
     buf.push_str("\"$sessionId\":${session_id}")
+    first = false
+  }
+
+  if has_regex_query(q) {
+    if !first {
+      buf.push_byte(44) // ','
+    }
+    buf.push_str("\"maxTimeMS\":${regex_max_time_ms}")
   }
 
   buf.push_byte(125) // '}'
@@ -435,6 +478,7 @@ fn add_index_spec(
   specs: Array(IndexSpec),
   names: Hash(String, String),
   seen: Hash(String, Bool),
+  used_names: Hash(String, Bool),
   coll: String,
   schema: Schema,
   fields: Array(String),
@@ -455,7 +499,14 @@ fn add_index_spec(
     nbuf.push_byte(95) // '_'
     append_safe_ident(nbuf, f)
   }
-  name = nbuf.to_s()
+  base_name = nbuf.to_s()
+  name = base_name
+  suffix = 2
+  while !used_names.get(name).is_nil() {
+    name = "${base_name}_${suffix}"
+    suffix += 1
+  }
+  used_names[name] = true
 
   kbuf = Buf.new(48)
   kbuf.push_byte(123) // '{'
@@ -497,6 +548,7 @@ pub fn prepare_indexes(collection: String, schema: Schema?): IndexPlan | Service
   names = Hash(String, String).new()
   sc = schema ?? return IndexPlan.new(specs, names)
   seen = Hash(String, Bool).new()
+  used_names = Hash(String, Bool).new()
 
   for uf in sc.unique_fields {
     if uf == "id" || uf == "_id" {
@@ -506,11 +558,11 @@ pub fn prepare_indexes(collection: String, schema: Schema?): IndexPlan | Service
     if fd = sc.find_field(uf) {
       is_partial = fd.partial
     }
-    add_index_spec(specs, names, seen, collection, sc, [uf], true, is_partial, uf)?
+    add_index_spec(specs, names, seen, used_names, collection, sc, [uf], true, is_partial, uf)?
   }
 
   for idx in sc.indexes {
-    if !idx.unique || idx.fields.size == 0 {
+    if !idx.unique {
       continue
     }
     all_id = true
@@ -524,18 +576,18 @@ pub fn prepare_indexes(collection: String, schema: Schema?): IndexPlan | Service
       continue
     }
     dkey = if idx.fields.size == 1 { idx.fields[0] } else { idx.fields.join("_") }
-    add_index_spec(specs, names, seen, collection, sc, idx.fields, true, idx.partial, dkey)?
+    add_index_spec(specs, names, seen, used_names, collection, sc, idx.fields, true, idx.partial, dkey)?
   }
 
   for inf in sc.indexed_fields {
     if inf == "id" || inf == "_id" {
       continue
     }
-    add_index_spec(specs, names, seen, collection, sc, [inf], false, false, inf)?
+    add_index_spec(specs, names, seen, used_names, collection, sc, [inf], false, false, inf)?
   }
 
   for idx in sc.indexes {
-    if idx.unique || idx.fields.size == 0 {
+    if idx.unique {
       continue
     }
     all_id = true
@@ -549,7 +601,7 @@ pub fn prepare_indexes(collection: String, schema: Schema?): IndexPlan | Service
       continue
     }
     dkey = if idx.fields.size == 1 { idx.fields[0] } else { idx.fields.join("_") }
-    add_index_spec(specs, names, seen, collection, sc, idx.fields, false, idx.partial, dkey)?
+    add_index_spec(specs, names, seen, used_names, collection, sc, idx.fields, false, idx.partial, dkey)?
   }
 
   IndexPlan.new(specs, names)

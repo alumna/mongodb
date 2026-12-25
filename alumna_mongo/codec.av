@@ -9,6 +9,19 @@ import std.hex
 import std.random
 import std.time
 
+const max_extjson_depth = 128
+
+fn validate_extjson_key(key: String): Void | ServiceError {
+  if !key.is_utf8() {
+    return ServiceError.bad_request("invalid UTF-8 in document key")
+  }
+  for b in key.bytes {
+    if b == 0 {
+      return ServiceError.bad_request("document key cannot contain embedded NUL byte")
+    }
+  }
+}
+
 pub fn is_valid_oid(s: String): Bool {
   bs = s.bytes
   if bs.size != 24 {
@@ -39,9 +52,6 @@ pub fn new_oid: String {
 
 fn find_scheme_sep(s: String, from: Int): Int {
   bs = s.bytes
-  if bs.size < 3 {
-    return -1
-  }
   i = from
   limit = bs.size - 2
   while i < limit {
@@ -70,9 +80,31 @@ pub fn sanitize_error(msg: String): String {
     }
     after = sep + 3
     auth_end = after
+    seen_at = false
     while auth_end < bs.size {
       b = bs[auth_end]
-      if b == 47 || b == 63 || b == 35 || b <= 32 {
+      if b == 64 {
+        seen_at = true
+      } else if b == 44 {
+        if seen_at {
+          break
+        }
+        next_sep = find_scheme_sep(msg, auth_end + 1)
+        if next_sep >= 0 {
+          has_at_before = false
+          j = auth_end + 1
+          while j < next_sep {
+            if bs[j] == 64 {
+              has_at_before = true
+              break
+            }
+            j += 1
+          }
+          if !has_at_before {
+            break
+          }
+        }
+      } else if b == 47 || b == 63 || b == 35 || b == 34 || b == 39 || b <= 32 {
         break
       }
       auth_end += 1
@@ -198,11 +230,11 @@ pub fn write_json_str(buf: Buf, s: String): Void | ServiceError {
   write_any(buf, s) else e { return ServiceError.bad_request(e.message()) }
 }
 
-pub fn write_extjson_any(buf: Buf, v: AnyData): Void | ServiceError {
+pub fn write_extjson_any(buf: Buf, v: AnyData, depth: Int = 0): Void | ServiceError {
+  if depth > max_extjson_depth {
+    return ServiceError.bad_request("Extended JSON maximum nesting depth exceeded")
+  }
   switch v {
-    case nil {
-      buf.push_str("null")
-    }
     case b: Bool {
       buf.push_str(if b { "true" } else { "false" })
     }
@@ -232,7 +264,7 @@ pub fn write_extjson_any(buf: Buf, v: AnyData): Void | ServiceError {
         if i > 0 {
           buf.push_byte(44) // ','
         }
-        write_extjson_any(buf, item)?
+        write_extjson_any(buf, item, depth + 1)?
       }
       buf.push_byte(93) // ']'
     }
@@ -240,15 +272,19 @@ pub fn write_extjson_any(buf: Buf, v: AnyData): Void | ServiceError {
       buf.push_byte(123) // '{'
       first = true
       for k, val in rec {
+        validate_extjson_key(k)?
         if !first {
           buf.push_byte(44) // ','
         }
         first = false
         write_json_str(buf, k)?
         buf.push_byte(58) // ':'
-        write_extjson_any(buf, val)?
+        write_extjson_any(buf, val, depth + 1)?
       }
       buf.push_byte(125) // '}'
+    }
+    else {
+      buf.push_str("null")
     }
   }
 }
@@ -287,6 +323,7 @@ pub fn encode_document(oid: String?, data: Record): String | ServiceError {
     if k == "id" || k == "_id" {
       continue
     }
+    validate_extjson_key(k)?
     if !first {
       buf.push_byte(44) // ','
     }
@@ -311,6 +348,7 @@ pub fn encode_eq_filter(oid: String, equals: Record): String | ServiceError {
     if k == "id" || k == "_id" {
       continue
     }
+    validate_extjson_key(k)?
     buf.push_byte(44) // ','
     write_json_str(buf, k)?
     buf.push_str(":{\"$eq\":")
@@ -329,6 +367,7 @@ pub fn encode_update_doc(set_fields: Record, unset_paths: Array(String)): String
     buf.push_str("\"$set\":{")
     first = true
     for k, v in set_fields {
+      validate_extjson_key(k)?
       if !first {
         buf.push_byte(44) // ','
       }
@@ -346,6 +385,7 @@ pub fn encode_update_doc(set_fields: Record, unset_paths: Array(String)): String
     }
     buf.push_str("\"$unset\":{")
     for i, path in unset_paths {
+      validate_extjson_key(path)?
       if i > 0 {
         buf.push_byte(44) // ','
       }
@@ -372,7 +412,7 @@ fn as_rec_any(v: AnyData): Record? {
   }
 }
 
-fn decode_extjson_rec(obj: Record): AnyData | ServiceError {
+fn decode_extjson_rec(obj: Record, depth: Int): AnyData | ServiceError {
   if obj.size == 1 {
     if oid_v = obj.get("$oid") {
       if s = as_str_any(oid_v) {
@@ -431,22 +471,25 @@ fn decode_extjson_rec(obj: Record): AnyData | ServiceError {
   }
   out: Record = Hash(String, AnyData).new()
   for k, v in obj {
-    out[k] = decode_extjson_any(v)?
+    out[k] = decode_extjson_any(v, depth + 1)?
   }
   out
 }
 
-pub fn decode_extjson_any(v: AnyData): AnyData | ServiceError {
+pub fn decode_extjson_any(v: AnyData, depth: Int = 0): AnyData | ServiceError {
+  if depth > max_extjson_depth {
+    return ServiceError.internal("Extended JSON maximum nesting depth exceeded")
+  }
   switch v {
     case arr: Array(AnyData) {
       out: Array(AnyData) = []
       for item in arr {
-        out.push(decode_extjson_any(item)?)
+        out.push(decode_extjson_any(item, depth + 1)?)
       }
       out
     }
     case obj: Hash(String, AnyData) {
-      decode_extjson_rec(obj)
+      decode_extjson_rec(obj, depth)
     }
     else { v }
   }
