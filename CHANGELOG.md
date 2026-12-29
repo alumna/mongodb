@@ -1,5 +1,15 @@
 # alumna-mongo Changelog
 
+## 2.1.0 - 2026-12-29
+
+### Added
+
+* **Underlying pool getter (`alumna_mongo/service.av`):** exposed read-only `pub get pool: mongo.Pool` on `Mongo` so applications can run custom counts, queries, or aggregations without opening a second connection pool.
+
+### Changed
+
+* Updated `alumna` dependency to `v0.5.0`.
+
 ## 2.0.0 - 2026-12-25
 
 ### Added
