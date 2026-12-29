@@ -833,6 +833,7 @@ fn main {
     uri = "mongodb://127.0.0.1:${port}/?directConnection=true&serverSelectionTimeoutMS=2000"
     m = alumna_mongo.connect(uri) else e { panic("connect: ${e.message()}") }
     t.check(!m.is_closed(), "mongo connected and open")
+    t.check(!m.pool.is_closed(), "mongo exposes underlying pool")
 
     // Mongo.service validation
     if _ = m.service("", "users") { t.fail("empty db") } else _ { t.check(true, "service empty db rejected") }

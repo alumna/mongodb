@@ -3,8 +3,8 @@ version = 1
 
 [[package]]
 name = "alumna"
-source = "git+https://github.com/alumna/backend.git#49833ed1801e69cb98bd9b991a0d628002758e1d"
-rev = "49833ed1801e69cb98bd9b991a0d628002758e1d"
+source = "git+https://github.com/alumna/backend.git#9ac9656b8abd22da8f7579d049824512b01f9b47"
+rev = "9ac9656b8abd22da8f7579d049824512b01f9b47"
 
 [[package]]
 name = "mongo"
